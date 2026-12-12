@@ -228,12 +228,42 @@ await t('"open calculator" alone works; an app that never appears is reported ho
   const r = await achieve('open flurbo', w);
   assert.notEqual(r.status, 'success'); assert.equal(r.verified, false); assert.match(r.message, /did not come to the front|did not confirm/i);
 });
+await t('a Microsoft Store/"get an app" prompt is an HONEST FAILURE, never "opened Notepad"', async () => {
+  const w = world({ startWindow: { title: 'Get Notepad from the Microsoft Store', app: 'Store.exe' } });
+  const r = await achieve('open notepad', w);
+  assert.notEqual(r.status, 'success', r.message);
+  assert.equal(r.verified, false);
+  assert.match(r.message, /Windows tried to open the Microsoft Store instead of Notepad/i, r.message);
+});
+await t('an app that never appears is an HONEST FAILURE (no launch-only success)', async () => {
+  const w = world({ neverOpen: true });
+  const r = await achieve('open notepad', w);
+  assert.notEqual(r.status, 'success', r.message);
+  assert.equal(r.verified, false);
+  assert.match(r.message, /did not come to the front|did not confirm/i, r.message);
+  assert.ok(w.sim.log.some((a) => a.type === 'launch' && a.app === 'notepad'), 'a launch was actually attempted');
+});
+await t('headless simDesktop Calculator run is fast (9+9, <2 s, 0 model calls, timed phases)', async () => {
+  const w = world();
+  const t0 = w.clock.now();
+  const r = await achieve('Open Calculator and do 9+9', w);
+  const elapsed = w.clock.now() - t0;
+  assert.equal(r.status, 'success', r.message);
+  assert.equal(w.sim.calc.display, '18');
+  assert.equal(r.stats.modelCalls, 0);
+  assert.ok(elapsed < 2000, `took ${elapsed} ms`);
+  const phases = new Set((r.stepTimings ?? []).map((s) => s.phase));
+  for (const phase of ['observe', 'verify', 'settle', 'act:launch', 'act:type', 'act:key']) {
+    assert.ok(phases.has(phase), `timing for ${phase}`);
+  }
+});
 await t('goal parsing: bare "open <app>" only', () => {
   assert.deepEqual(parseOpenAppGoal('please open the file explorer'), { spoken: 'file explorer', label: 'File Explorer' });
   assert.equal(parseOpenAppGoal('open chrome and search for cats'), null);
   assert.equal(parseOpenAppGoal('open calculator and do 1+1'), null);
   assert.equal(parseOpenAppGoal('open one two three four'), null);
   assert.equal(parseOpenAppGoal('hello there'), null);
+  assert.deepEqual(parseOpenAppGoal('open an app called Zorblax'), { spoken: 'Zorblax', label: 'Zorblax' });
 });
 
 /* ==================== 3. the runner never trusts a claim ================= */

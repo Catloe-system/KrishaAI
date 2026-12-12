@@ -16,6 +16,8 @@
 import type { AgentTool, ToolPermission, ToolResult } from '../types';
 import { ok, fail } from '../types';
 import { achieveGoal, type AchieveDeps } from './achieve';
+import { parseCalculatorGoal } from './calculatorRecipe';
+import type { EpisodeStep } from '../learning/episodeLog';
 
 /**
  * The permission domains this tool really needs: it reads the screen
@@ -24,6 +26,27 @@ import { achieveGoal, type AchieveDeps } from './achieve';
  * all default-deny, so nothing happens until the operator grants them.
  */
 const COMPUTER_PERMISSIONS: ToolPermission[] = ['screen.observation', 'mouse.control', 'keyboard.control'];
+
+/**
+ * Real steps for the episode log: action kind + result only. No typed text
+ * except the expression of a math goal, and never screen text.
+ */
+function episodeSteps(result: Awaited<ReturnType<typeof achieveGoal>>): EpisodeStep[] {
+  const expression = parseCalculatorGoal(result.goal)?.expression;
+  const out: EpisodeStep[] = result.steps.map((s) => {
+    const base: EpisodeStep =
+      s.kind === 'action'
+        ? {
+            type: s.action.type,
+            result: s.changed === false ? 'no-effect' : s.expectMet === false ? 'unexpected' : 'ok',
+          }
+        : { type: s.kind, result: s.kind === 'action-error' ? 'error' : s.kind === 'rejected-done' ? 'rejected' : 'failed' };
+    if (expression && s.kind === 'action' && s.action.type === 'type') base.expression = expression;
+    return base;
+  });
+  out.push({ type: 'verify', result: result.verified ? 'pass' : 'fail' });
+  return out;
+}
 
 export type ComputerAchieveToolDeps = Omit<AchieveDeps, 'signal'> & {
   /** Read at call time, so it can return a fresh AbortSignal / flag each run (e.g. Krisha's emergency stop). */
@@ -93,6 +116,11 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
               route: result.route,
               actions: result.stats.actions,
               modelCalls: result.stats.modelCalls,
+              durationMs: result.stats.ms,
+              /** Duration per phase/step only — no screen text or timestamps of content. */
+              stepTimings: result.stepTimings ?? [],
+              episodeSteps: episodeSteps(result),
+              outcomeLabel: 'verified-pass',
               finalWindow: result.finalWindow,
             },
           });
@@ -108,12 +136,12 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
           return fail(unverified, {
             errorKind: 'verification_failed',
             retryable: false,
-            output: { summary: unverified, message: unverified, verified: false, route: result.route, modelCalls: result.stats.modelCalls },
+            output: { summary: unverified, message: unverified, verified: false, route: result.route, modelCalls: result.stats.modelCalls, durationMs: result.stats.ms, stepTimings: result.stepTimings ?? [], episodeSteps: episodeSteps(result), outcomeLabel: 'unverified-pass' },
           });
         }
         // A non-success is a FAILURE, never a silent success: the honest
         // message says what was and was not confirmed.
-        return fail(result.message, { errorKind: 'execution_error', retryable: false, output: { summary: result.message, message: result.message, verified: false, route: result.route, modelCalls: result.stats.modelCalls } });
+        return fail(result.message, { errorKind: 'execution_error', retryable: false, output: { summary: result.message, message: result.message, verified: false, route: result.route, modelCalls: result.stats.modelCalls, durationMs: result.stats.ms, stepTimings: result.stepTimings ?? [], episodeSteps: episodeSteps(result), outcomeLabel: 'honest-fail' } });
       },
     },
   ];

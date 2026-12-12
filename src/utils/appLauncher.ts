@@ -789,8 +789,17 @@ export function getRecentApps(): LaptopApp[] {
 export function launchLaptopApp(
   app: LaptopApp,
   options?: { asAdmin?: boolean; taskParam?: string }
-): { success: boolean; method: 'protocol' | 'fallback' | 'host_bridge' } {
-  if (typeof window === 'undefined') return { success: false, method: 'protocol' };
+): {
+  /** False unless the window was verified in front — a dispatch is not a success. */
+  success: boolean;
+  /** True when the protocol/fallback was actually dispatched. */
+  dispatched: boolean;
+  verified: false;
+  method: 'protocol' | 'fallback' | 'host_bridge';
+  note: string;
+} {
+  const note = 'The launch was dispatched but not verified on screen; Windows may have shown the Microsoft Store instead.';
+  if (typeof window === 'undefined') return { success: false, dispatched: false, verified: false, method: 'protocol', note };
 
   recordRecentApp(app.id);
 
@@ -824,14 +833,14 @@ export function launchLaptopApp(
       }
     }, 1000);
 
-    return { success: true, method: 'protocol' };
+    return { success: false, dispatched: true, verified: false, method: 'protocol', note };
   } catch (err) {
     console.warn('Protocol launch note:', err);
     if (app.fallbackUrl) {
       window.open(app.fallbackUrl, '_blank');
-      return { success: true, method: 'fallback' };
+      return { success: false, dispatched: true, verified: false, method: 'fallback', note };
     }
-    return { success: false, method: 'protocol' };
+    return { success: false, dispatched: false, verified: false, method: 'protocol', note };
   }
 }
 

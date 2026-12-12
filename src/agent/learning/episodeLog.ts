@@ -73,12 +73,33 @@ export function buildImplicitFeedback(
 
 /** One finished task. `verified` is true only when an independent verifier
  * confirmed real state (computer.achieve or a universal domain verifier). */
+/** One real step: an action kind plus its result. Never screen text or tool payloads. */
+export interface EpisodeStep {
+  /** Action kind (launch/focus/type/key/click/wait/verify) or a tool name. */
+  type: string;
+  /** Result label (ok/failed/blocked/completed...), never typed text or screen text. */
+  result: string;
+  /** Only for math goals: the expression that was typed — no other typed text. */
+  expression?: string;
+}
+
+export interface EpisodeTiming {
+  step: number;
+  phase: string;
+  /** Duration only — no wall-clock timestamps and no screen text. */
+  durationMs: number;
+}
+
 export interface EpisodeRecord {
   id: string;
   timestamp: number; // epoch ms
   goal: string; // redacted, truncated (the computer.achieve goal when available)
   route: string; // tool/route used (e.g. 'computer.achieve' | 'agent')
-  steps: Array<{ type: string; result: string }>; // action type + result only
+  steps: EpisodeStep[]; // real action kind + result only
+  /** The verifier's final outcome label, e.g. verified-pass / honest-fail. */
+  outcome_label?: string;
+  /** Per-step durations only (launch/observe/action/settle/verify/total). */
+  timings?: EpisodeTiming[];
   outcome: 'pass' | 'fail' | 'uncertain';
   verified: boolean;
   duration_ms: number;
@@ -102,6 +123,14 @@ export interface AchieveEvidence {
   verification?: { method: string };
   /** The runner's real model-call count for this goal. */
   model_calls: number;
+  /** Real step sequence (action kind + result), no screen text or typed text. */
+  steps?: EpisodeStep[];
+  /** The verifier's final outcome label. */
+  outcomeLabel?: string;
+  /** Per-phase durations only. */
+  timings?: EpisodeTiming[];
+  /** Total run duration as measured by the runner. */
+  durationMs?: number;
 }
 
 /** Injectable sink: append a line, read all lines back. */
@@ -119,10 +148,11 @@ export function buildEpisodeRecord(
     implicitFeedback?: ImplicitFeedbackSignal;
   }
 ): EpisodeRecord {
-  const steps = (task.plan?.steps ?? []).map((s) => ({
-    type: s.toolName,
-    result: s.status,
-  }));
+  // Prefer the REAL goal-runner step sequence. The plan-level steps are only
+  // a fallback for tasks that never reached computer.achieve.
+  const steps: EpisodeStep[] = achieve?.steps?.length
+    ? achieve.steps
+    : (task.plan?.steps ?? []).map((s) => ({ type: s.toolName, result: s.status }));
   const executed = steps.filter((s) => s.result !== 'pending').length;
   const route =
     steps.find((s) => s.type !== 'system.note')?.type ??
@@ -146,10 +176,16 @@ export function buildEpisodeRecord(
     steps,
     outcome,
     verified,
-    duration_ms,
+    duration_ms: achieve?.durationMs ?? duration_ms,
     error: task.error ?? null,
     model_calls: achieve?.model_calls ?? executed,
   };
+  if (achieve) {
+    record.outcome_label =
+      achieve.outcomeLabel ??
+      (achieve.verified ? 'verified-pass' : outcome === 'pass' ? 'unverified-pass' : 'honest-fail');
+    if (achieve.timings?.length) record.timings = achieve.timings;
+  }
   if (achieve?.verification) {
     record.verification = achieve.verification;
     record.domain = 'screen';
@@ -179,10 +215,11 @@ export function redactEpisode(record: EpisodeRecord): EpisodeRecord {
     ...record,
     goal: redact(record.goal, 200) ?? '',
     error: redact(record.error, 200),
-    steps: record.steps.map((s) => ({
-      type: s.type,
-      result: s.result,
-    })),
+    steps: record.steps.map((s) => {
+      const out: EpisodeStep = { type: s.type, result: s.result };
+      if (s.expression) out.expression = redact(s.expression, 80) ?? undefined;
+      return out;
+    }),
   };
 }
 

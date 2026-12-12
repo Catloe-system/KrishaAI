@@ -32,10 +32,22 @@ const CONNECTORS = new Set([
 ]);
 
 const OPEN_RE = /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:open|launch|start|run)\s+(?:the\s+)?(.+?)(?:\s+(?:app|application|program))?\s*[.!?]*$/i;
+/** "open an app called Zorblax" is still a bare open-app request. */
+const CALLED_RE = /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:open|launch|start|run)\s+(?:an?\s+)?(?:app|application|program)\s+(?:called|named)\s+(.+?)\s*[.!?]*$/i;
+
+/** A Store / "get this app" page is NOT the app the user asked for. */
+export function isStorePrompt(title: string | undefined, requested?: string): boolean {
+  if (!title) return false;
+  // Asking for the Store itself is a legitimate open-app goal.
+  if (requested && (/microsoft\s+store/i.test(requested) || /^\s*store\s*$/i.test(requested))) return false;
+  return /\bmicrosoft\s+store\b|\bget\s+(?:an?\s+)?app\b|\bget\s+this\s+app\b|\bstore\b/i.test(title);
+}
 
 export function parseOpenAppGoal(goal: string): { spoken: string; label: string } | null {
   if (typeof goal !== 'string' || goal.length > 100) return null;
-  const m = OPEN_RE.exec(goal.trim());
+  const cleaned = goal.trim();
+  const called = CALLED_RE.exec(cleaned);
+  const m = called ?? OPEN_RE.exec(cleaned);
   if (!m) return null;
   const spoken = m[1].trim().replace(/\s+/g, ' ');
   const words = spoken.split(' ');
@@ -52,6 +64,16 @@ function createOpenAppVerifier(label: string): Verifier {
     async check(obs): Promise<VerifyResult> {
       const title = obs.activeWindow?.title;
       if (title === undefined) return { ok: false, detail: 'I cannot see which window is in front' };
+      if (isStorePrompt(title, label)) {
+        // The launch may have "succeeded" (a protocol was dispatched), but the
+        // user did NOT get the app: Windows offered to buy/download it instead.
+        return {
+          ok: false,
+          detail: `Windows tried to open the Microsoft Store instead of ${label} (the front window is "${title}")`,
+          expected: label,
+          actual: title,
+        };
+      }
       return includesCI(title, label)
         ? { ok: true, detail: `the front window is "${title}"`, expected: label, actual: title }
         : { ok: false, detail: `the front window is "${title}", not ${label}`, expected: label, actual: title };
@@ -67,14 +89,23 @@ function createOpenAppDecider(spoken: string, label: string): Decider {
   return {
     usesModel: false,
     async decide(ctx: DecideContext): Promise<Decision> {
+      // A Store page is the answer Windows gave instead of the app. Retrying a
+      // protocol click that produced it will only produce it again.
+      const title = ctx.obs.activeWindow?.title;
+      if (isStorePrompt(title, label)) {
+        return { kind: 'blocked', reason: `Windows tried to open the Microsoft Store instead of ${label} (the front window is "${title ?? 'unknown'}")` };
+      }
       // The runner already confirmed the title does not match yet.
       if (launches === 0) {
         launches++;
         return act({ type: 'launch', app: spoken }, `open ${label}`);
       }
-      if (waits < 4) {
+      if (waits < 8) {
         waits++;
-        return act({ type: 'wait', ms: 700 }, `give ${label} time to appear`);
+        // Short bounded poll instead of one long blind sleep: the runner
+        // re-observes (and settles) after every action, so each wait is a new
+        // chance to see the window rather than a fixed 700 ms pause.
+        return act({ type: 'wait', ms: 200 }, `poll for ${label} to appear`);
       }
       if (ctx.caps.focus && focusTries < 2) {
         focusTries++;
@@ -85,9 +116,9 @@ function createOpenAppDecider(spoken: string, label: string): Decider {
         waits = 0;
         return act({ type: 'launch', app: spoken }, `try opening ${label} again`);
       }
-      if (waits < 7) {
+      if (waits < 12) {
         waits++;
-        return act({ type: 'wait', ms: 700 }, `wait for ${label}`);
+        return act({ type: 'wait', ms: 200 }, `keep polling for ${label}`);
       }
       return { kind: 'blocked', reason: `${label} did not come to the front (the active window is "${ctx.obs.activeWindow?.title ?? 'unknown'}")` };
     },

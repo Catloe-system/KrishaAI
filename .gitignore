@@ -12,3 +12,6 @@ C:/ProgramData/Krisha/sandbox/audit/
 # Scratch / cache output (already committed before this branch; new output excluded going forward)
 .audit-tmp/
 .gmp_cache/
+.venv/
+her_memory/
+__pycache__/

@@ -171,6 +171,12 @@ export async function readCalculatorDisplay(obs: Observation, driver: ComputerDr
   if (obs.visibleText) {
     const m = /display\s+is\s*([^\r\n]+)/i.exec(obs.visibleText);
     if (m) return m[0].trim();
+    // Windows builds expose the divide-by-zero error as a plain element name
+    // ("Cannot divide by zero"), not as "Display is ...". Without this fallback
+    // a correct error message looks like an unreadable display and the recipe
+    // retries and falls back to a slow vision call.
+    const line = obs.visibleText.split(/\r?\n/).find((l) => /divid(?:e|ing)\s+by\s+zero/i.test(l));
+    if (line) return line.trim();
   }
   return null;
 }
@@ -211,6 +217,14 @@ export function createCalculatorVerifier(calc: ParsedCalculation): Verifier {
       //    sentence — the reliable, intended signal.
       const text = await readCalculatorDisplay(obs, driver);
       const parsed = text ? parseCalculatorDisplay(text) : null;
+      // The error may be anywhere in the UIA tree (not only in the result
+      // element). A locally computed div0 goal expects exactly this message.
+      if (
+        accept.some((a) => a.value.kind === 'div0') &&
+        obs.visibleText && /divid(?:e|ing)\s+by\s+zero/i.test(obs.visibleText)
+      ) {
+        return { ok: true, detail: 'Calculator reports that it cannot divide by zero', expected: expectedText, actual: 'cannot divide by zero' };
+      }
       if (parsed?.kind === 'div0') {
         if (accept.some((a) => a.value.kind === 'div0')) {
           return { ok: true, detail: 'Calculator reports that it cannot divide by zero', expected: expectedText, actual: 'cannot divide by zero' };
@@ -276,17 +290,19 @@ export function createCalculatorDecider(calc: ParsedCalculation): Decider {
           launches++;
           return act({ type: 'launch', app: 'calculator' }, 'open Calculator', { expect: { windowTitleIncludes: 'Calculator' } });
         }
-        if (!sawCalculator && waits < 4) {
+        if (!sawCalculator && waits < 12) {
           waits++;
-          return act({ type: 'wait', ms: 700 }, 'give Calculator time to appear');
+          // Short bounded polls: the runner settles and re-observes after each
+          // one, so this stops as soon as the window is really there.
+          return act({ type: 'wait', ms: 200 }, 'poll for Calculator to appear');
         }
         if (ctx.caps.focus && focusTries < 2) {
           focusTries++;
           return act({ type: 'focus', title: 'Calculator' }, 'bring Calculator to the front', { expect: { windowTitleIncludes: 'Calculator' } });
         }
-        if (waits < 7) {
+        if (waits < 14) {
           waits++;
-          return act({ type: 'wait', ms: 700 }, 'wait for Calculator');
+          return act({ type: 'wait', ms: 200 }, 'keep polling for Calculator');
         }
         if (launches < 2) {
           launches++;
@@ -313,7 +329,7 @@ export function createCalculatorDecider(calc: ParsedCalculation): Decider {
             // The runner already checked the display after Enter and it did not match.
             if (!lagWaited) {
               lagWaited = true;
-              return act({ type: 'wait', ms: 600 }, 'the result may still be updating');
+              return act({ type: 'wait', ms: 200 }, 'poll once more for the result to update');
             }
             if (retries >= 2) {
               const m = /display\s+is\s*([^\r\n]+)/i.exec(ctx.obs.visibleText ?? '');

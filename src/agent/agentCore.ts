@@ -348,6 +348,11 @@ export class AgentCore {
           });
           this.finalizeTask(taskId, 'failed');
           this.events.emit({ name: 'TASK_FAILED', taskId, payload: { error: attached.reason, reason: 'plan_validation_failed' }, timestamp: Date.now() });
+          if (this.episodeLogger) {
+            this.recordTaskEpisode(this.store.get(taskId)!);
+          } else {
+            console.warn("[episode] episodeLogger undefined — task not logged", taskId);
+          }
           return this.store.get(taskId)!;
         }
       }
@@ -611,6 +616,16 @@ export class AgentCore {
               ? { method: String((out.verification as Record<string, unknown>).method ?? '') }
               : undefined,
           model_calls: typeof out.modelCalls === 'number' ? out.modelCalls : 0,
+          steps: Array.isArray(out.episodeSteps) ? (out.episodeSteps as any) : undefined,
+          outcomeLabel: typeof out.outcomeLabel === 'string' ? out.outcomeLabel : undefined,
+          timings: Array.isArray(out.stepTimings)
+            ? (out.stepTimings as any[]).map((t: any) => ({
+                step: Number(t.step) || 0,
+                phase: String(t.phase ?? ''),
+                durationMs: Number(t.durationMs) || 0,
+              }))
+            : undefined,
+          durationMs: typeof out.durationMs === 'number' ? out.durationMs : undefined,
         };
       }
 

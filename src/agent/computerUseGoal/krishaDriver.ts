@@ -144,8 +144,30 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         if (isStopError(err)) throw new AbortedError('the emergency stop is active');
         const transient = err instanceof ObservationUnavailableError && (err.status === 0 || err.status >= 500);
         if (!transient || attempt >= 2) throw err;
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        // Short bounded retry: a transient hiccup should cost ~0.5 s total,
+        // not 1.2 s of blind sleeps.
+        await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
       }
+    }
+  };
+
+  /**
+   * Poll the foreground window at a short interval until `ready` is true or a
+   * bounded deadline passes. Replaces long blind sleeps: the first moment the
+   * UI is actually ready is the moment we move on.
+   */
+  const pollUntilReady = async (
+    ready: (snapshot: UiaSnapshot | null) => boolean,
+    timeoutMs: number,
+    intervalMs = 100
+  ): Promise<UiaSnapshot | null> => {
+    const deadline = Date.now() + timeoutMs;
+    let snapshot: UiaSnapshot | null = null;
+    for (;;) {
+      snapshot = await readForeground();
+      if (ready(snapshot)) return snapshot;
+      if (Date.now() >= deadline) return snapshot;
+      await sleep(intervalMs);
     }
   };
 
@@ -163,37 +185,35 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const launchApp = async (app: string): Promise<void> => {
     return await timed('launch', async () => {
       const name = app.trim();
-    for (let attempt = 0; attempt < 4; attempt++) {
+      const isSearch = (s: UiaSnapshot | null): boolean =>
+        s !== null && (/\bsearch\b/i.test(s.title ?? '') || s.elements.some((e) => e.id === 'SearchTextBox' || /^search\s?box$/i.test(e.name ?? '')));
+
       await keyboard.pressKey('win', { verify: false });
-      await sleep(300);
-      const snapshot = await readForeground();
-      if (snapshot === null) {
-        throw new Error('the screen could not be read, so the app name was not typed anywhere');
-      }
-      const title = snapshot.title ?? '';
-      const searchBox = snapshot.elements.some(
-        (e) => e.id === 'SearchTextBox' || /^search\s?box$/i.test(e.name ?? '')
-      );
-      if (searchBox || /search/i.test(title)) break; // the search box is really there
-      if (attempt === 3) {
+      const search = await pollUntilReady(isSearch, 1500);
+      if (!isSearch(search)) {
         throw new Error(
-          `the Start-menu search did not open (the focused window is "${title || 'not readable'}"), so the app name was not typed anywhere`
+          `the Start-menu search did not open (the focused window is "${search?.title || 'not readable'}"), so the app name was not typed anywhere`
         );
       }
-      await sleep(200);
-    }
-    await keyboard.type(name, { verify: false });
-    await sleep(400);
-    await keyboard.pressKey('enter', { verify: false });
-    // The search UI can stay on top for a moment after Enter. If it does, it
-    // is still the focused window, and the next keystrokes would go into the
-    // search box instead of the app that was just opened.
-    await sleep(500);
-    const after = await readForeground();
-    if (after && /search/i.test(after.title)) {
-      await keyboard.pressKey('escape', { verify: false });
-      await sleep(200);
-    }
+
+      await keyboard.type(name, { verify: false });
+      // Poll for the typed query to be visible before committing with Enter.
+      await pollUntilReady(
+        (s) => s !== null && s.elements.some((e) => e.name?.toLowerCase().includes(name.toLowerCase())),
+        800
+      );
+
+      await keyboard.pressKey('enter', { verify: false });
+      // The search UI can stay on top briefly after Enter. Poll until it is
+      // gone instead of sleeping a fixed 500 ms; the app window may be there.
+      let after = await pollUntilReady((s) => !isSearch(s), 1500);
+      if (isSearch(after)) {
+        await keyboard.pressKey('escape', { verify: false });
+        after = await pollUntilReady((s) => !isSearch(s), 500);
+      }
+      if (isSearch(after)) {
+        throw new Error(`the Start-menu search is still in front, so ${name} could not be confirmed as open`);
+      }
     });
   };
 

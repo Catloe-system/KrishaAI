@@ -596,7 +596,9 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       // Perform it.
       const before = working;
       try {
-        await timePhase('act', async () => execute(action));
+        // `act:<kind>` names the launched app/key/etc. in the timing record;
+        // the real driver also emits its own `launch` phase through onTiming.
+        await timePhase(`act:${action.type}`, async () => execute(action));
       } catch (e: any) {
         if (e instanceof AbortedError) throw e;
         actionErrors++;

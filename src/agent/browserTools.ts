@@ -144,16 +144,20 @@ export function createBrowserTools(memory: MemoryService = getMemoryService()): 
           category: app.category,
           description: app.description,
         };
-        if (!launch.success) {
+        if (!launch.dispatched) {
           return fail(`Could not launch ${app.name} (protocol ${app.protocol} not handled)`, {
             retryable: false,
             ui: [{ kind: 'app_action', action: appAction }],
           });
         }
-        // Honest note: protocol dispatch accepted by the browser does not prove the OS started the app.
-        return ok({
-          output: { launched: true, method: launch.method, app: app.name, verified: false },
-          state: { lastLaunchedApp: app.name },
+        // A protocol click being accepted is NOT success: Windows can answer
+        // with a "get this app from the Microsoft Store" page. Only the
+        // verified openAppRecipe (front window checked) may report success.
+        const honest = `I asked Windows to open ${app.name}, but I cannot confirm that ${app.name} is in front — Windows may have shown the Microsoft Store instead.`;
+        return fail(honest, {
+          errorKind: 'verification_failed',
+          retryable: false,
+          output: { launched: false, method: launch.method, app: app.name, verified: false, summary: honest, message: honest },
           ui: [{ kind: 'app_action', action: appAction }, pose()],
         });
       },

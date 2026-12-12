@@ -15,6 +15,7 @@ import { isLocationIntent } from '../utils/locationService';
 import { isKnownKey, isKnownModifier } from './computer/keyboardTypes';
 import { looksLikeReminderRequest } from './reminders/reminderParser';
 import { matchScreenGoal } from './computerUseGoal/screenGoalDetection';
+import { parseOpenAppGoal } from './computerUseGoal/openAppRecipe';
 import { stripVocativePrefix } from './vocative';
 
 export const REPORT_CLAUSE_RE =
@@ -877,6 +878,11 @@ export function isComputerAchieveRequest(text: string): boolean {
   const clean = text.trim();
   if (!clean) return false;
   if (classifyComputerAchieveIntent(clean)) return true;
+  // A bare "open <app>" (including "open an app called X") is NOT handled by
+  // the one-shot app launcher: that path reports success from a protocol click
+  // without ever looking at the screen, and never writes an episode. Send it
+  // through computer.achieve, whose openAppRecipe verifies the front window.
+  if (parseOpenAppGoal(clean)) return true;
   const clauses = splitIntoClauses(clean);
   if (clauses.length >= 2) {
     const first = classifyStep(clauses[0]);

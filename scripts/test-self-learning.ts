@@ -266,6 +266,15 @@ async function run(): Promise<void> {
   console.log('\nTest 6 — Bandit Tool Selection in selectToolForCapability');
   const reg = new ToolRegistry();
   reg.register({
+    name: 'fs.move',
+    description: 'Move files',
+    category: 'test',
+    capabilities: ['fs'],
+    riskLevel: 'low',
+    reliability: 0.9,
+    execute: async () => ok({ output: { verified: true } }),
+  });
+  reg.register({
     name: 'fs.legacy_copy',
     description: 'Legacy copy',
     category: 'test',

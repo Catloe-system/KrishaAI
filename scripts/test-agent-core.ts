@@ -17,8 +17,10 @@ import {
   HeuristicPlanner,
   extractGoal,
 } from '../src/agent/planner';
-import type { AgentTool, ToolResult } from '../src/agent/types';
+import type { AgentGoal, AgentPlan, AgentTool, PlanStep, ToolResult } from '../src/agent/types';
 import { ok, fail } from '../src/agent/types';
+import { PlanEngine } from '../src/agent/planning/planEngine';
+import type { Planner } from '../src/agent/planner';
 
 let passed = 0;
 let failed = 0;
@@ -312,9 +314,23 @@ function tool(name: string, execute: AgentTool['execute'], extra: Partial<AgentT
     readLines: () => [...lines],
   };
   const logger = new EpisodeLogger(sink);
-  const goal = { description: 'Open Calculator and do 77*88', rawInput: 'Open Calculator and do 77*88', kind: 'command' as const };
-  const step1 = { id: 's1', description: 'computer.achieve', toolName: 'computer.achieve', input: { goal: 'Open Calculator and do 77*88' }, status: 'pending', attempts: 0 } as any;
-  const planner = { makePlan: () => ({ goal, steps: [step1], createdAt: Date.now(), revision: 1 }), proposeAlternative: () => null } as any;
+  const step1: PlanStep = {
+    id: 's1',
+    description: 'computer.achieve',
+    toolName: 'computer.achieve',
+    input: { goal: 'Open Calculator and do 77*88' },
+    status: 'pending',
+    attempts: 0,
+  };
+  const planner: Planner = {
+    makePlan: (goal: AgentGoal): AgentPlan => ({
+      goal,
+      steps: [step1],
+      createdAt: Date.now(),
+      revision: 1,
+    }),
+    proposeAlternative: () => null,
+  };
   const core = new AgentCore({ registry, events: bus, store, permissions, planner, episodeLogger: logger });
   const system: AgentSystem = { core, permissions } as AgentSystem;
   const result = await runAgentTask(system, 'Open Calculator and do 77*88');
@@ -324,6 +340,48 @@ function tool(name: string, execute: AgentTool['execute'], extra: Partial<AgentT
   assert(rec.verified === true, 'verified=true for goal-runner confirmed run');
   assert(rec.goal === 'Open Calculator and do 77*88', 'carries the computer.achieve goal');
   assert(typeof rec.model_calls === 'number', 'has model_calls');
+}
+
+// ---------------------------------------------------------------- Entry function (runAgentTask) logs a failed-plan episode too
+{
+  console.log('Entry function — runAgentTask logs exactly one episode for a rejected plan');
+  const bus = new AgentEventBus();
+  const registry = new ToolRegistry(bus);
+  const permissions = new PermissionManager();
+  const store = new TaskStore(new MemoryStorage());
+  const lines: string[] = [];
+  const sink: EpisodeSink = {
+    append: (line) => lines.push(line),
+    readLines: () => [...lines],
+  };
+  const logger = new EpisodeLogger(sink);
+  const planner: Planner = {
+    makePlan: (goal: AgentGoal): AgentPlan => ({
+      goal,
+      steps: [{
+        id: 'bad',
+        description: 'unregistered tool',
+        toolName: 'tool.not.registered',
+        input: {},
+        status: 'pending',
+        attempts: 0,
+      }],
+      createdAt: Date.now(),
+      revision: 1,
+    }),
+    proposeAlternative: () => null,
+  };
+  // PlanEngine rejects the plan before execution (missing tool), exercising the
+  // attachPlan failure terminal path in AgentCore.executeTask.
+  const planning = new PlanEngine({ registry, events: bus, permissions });
+  const core = new AgentCore({ registry, events: bus, store, permissions, planner, planning, episodeLogger: logger });
+  const system: AgentSystem = { core, permissions } as AgentSystem;
+  const result = await runAgentTask(system, 'do something impossible');
+  assertEqual(result.task.status, 'failed', 'rejected plan fails the task');
+  assertEqual(lines.length, 1, 'exactly one episode logged for rejected plan');
+  const rec = JSON.parse(lines[0]) as EpisodeRecord;
+  assertEqual(rec.outcome, 'fail', 'episode outcome=fail');
+  assert(rec.verified === false, 'unverified failure is not marked verified');
 }
 
 // ---------------------------------------------------------------- summary

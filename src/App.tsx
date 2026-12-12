@@ -63,6 +63,7 @@ import { KrishaAvatar, VideoAnimationPose } from './components/KrishaAvatar';
 import { KrixAvatar, startKrixAudioAnalysis, stopKrixAudioAnalysis } from './components/KrixAvatar3D';
 import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, type AgentSystem } from './agent/bridge';
 import { looksLikeReminderRequest } from './agent/reminders/reminderParser';
+import { parseOpenAppGoal } from './agent/computerUseGoal/openAppRecipe';
 import {
   createReminder,
   getUserTimeZone,
@@ -1788,6 +1789,18 @@ export default function App() {
       ) {
         setActiveModal('web_browser');
       }
+    }
+
+    // A bare "open <app>" is never finished by the inline chat path: a
+    // protocol click can land on a Microsoft Store page while nothing of the
+    // app is on screen, and this path does not write an episode. It is routed
+    // to computer.achieve above (verified window + one episode). If no agent
+    // system is available, say so honestly instead of claiming success.
+    if (parseOpenAppGoal(text)) {
+      setLastSpokenText(
+        `I can't confirm that ${parseOpenAppGoal(text)!.label} opened, because I can't check the screen right now. I won't say it worked when I can't see it.`
+      );
+      return;
     }
 
     // Check for native laptop app launch commands (e.g. "open spotify on my laptop", "open vs code", "launch discord")

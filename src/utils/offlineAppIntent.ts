@@ -669,6 +669,13 @@ export function generateOfflineAppResponse(
         blushLevel = 0.25;
         break;
     }
+    // A dispatched protocol is not proof: Windows can show a "get this app
+    // from the Microsoft Store" page instead. Offline there is no way to look
+    // at the screen, so never claim the app was opened.
+    const topic = appId === 'calculator' ? (isHindi ? ' hisab tab shuru karte hain jab screen par dikhe.' : ' math can wait until I can see it.') : '';
+    reply = isHindi
+      ? `Maine ${appName} kholne ki koshish ki, lekin screen par confirm nahi kar paayi — Windows Store ka prompt aa sakta hai.${topic}`
+      : `I tried to open ${appName}, but I can't confirm it is actually in front — Windows may have shown the Microsoft Store instead.${topic}`;
   }
 
   return {

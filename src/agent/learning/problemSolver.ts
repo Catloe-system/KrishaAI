@@ -56,7 +56,16 @@ export class ProblemSolver {
       };
     }
     if (/not found|no such|enoent|missing|cannot find|element/.test(msg)) {
-      if (step.toolName.startsWith('computer.') || step.toolName.startsWith('browser.')) {
+      // UI adapters are named either by their runtime namespace
+      // (computer./browser.) or by the neutral ui. namespace used by
+      // capability-level tools.  All three describe an absent target, not a
+      // missing file/resource, so they should be eligible for a sibling-tool
+      // recovery.
+      if (
+        step.toolName.startsWith('computer.') ||
+        step.toolName.startsWith('browser.') ||
+        step.toolName.startsWith('ui.')
+      ) {
         return {
           cause: 'element_not_found',
           hypothesis: `Target UI/DOM element was not found by "${step.toolName}"; an alternative modality or selector may succeed.`,
@@ -226,7 +235,15 @@ export class ProblemSolver {
     for (const wf of workflows) {
       if (wf.status !== 'active' || wf.confidence < 0.45) continue;
       if (!wf.steps.every((s) => registry.get(s.toolName) !== undefined)) continue;
-      const sim = hybridSimilarity(goal, wf.trigger.goalPattern, undefined, wf.trigger.domains);
+      // A workflow name is curated semantic evidence (for example, "Archive
+      // Downloads") and is frequently more specific than its compact trigger
+      // pattern ("archive old installers").  Score both and retain the
+      // stronger analogy, while still requiring that the recorded workflow is
+      // executable with the current tool registry.
+      const sim = Math.max(
+        hybridSimilarity(goal, wf.trigger.goalPattern, undefined, wf.trigger.domains),
+        hybridSimilarity(goal, wf.name)
+      );
       if (sim >= minSimilarity && (!best || sim > best.similarity)) {
         best = {
           workflow: wf,

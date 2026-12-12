@@ -15,6 +15,7 @@ import type { LearningStore } from './learningStore';
 import { SECRET_VALUE_RE } from './learningTypes';
 import type {
   AcquiredConcept,
+  Provenance,
   RevisionRequirement,
   StructuredCorrection,
 } from './learningTypes';
@@ -141,6 +142,20 @@ export class ReflectiveConsolidator {
         const conceptId = `c_lesson_${hashKey(`${cluster.route}|${cluster.representativeGoal}`)}`;
         const existing = store.getConcept(conceptId);
         const conf = Math.min(0.95, Math.round((0.55 + 0.1 * cluster.episodes.length) * 100) / 100);
+        // A verified_pattern cluster only contains episodes whose outcome is
+        // 'pass' and whose independent verifier confirmed real state (see
+        // clusterEpisodes). 'fact' is the only VerificationStatus that states
+        // this lesson is grounded in verified evidence.
+        const provenance: Provenance[] = [
+          ...(existing?.provenance ?? []),
+          {
+            source: 'task_outcome',
+            sourceId: lesson.id,
+            timestamp: now,
+            rawText: cluster.representativeGoal,
+            confidence: conf,
+          },
+        ];
         const concept: AcquiredConcept = {
           id: conceptId,
           label: `Verified: ${cluster.route}`,
@@ -149,17 +164,8 @@ export class ReflectiveConsolidator {
           prerequisites: existing?.prerequisites ?? [],
           knowledgeGaps: existing?.knowledgeGaps ?? [],
           confidence: Math.max(existing?.confidence ?? 0, conf),
-          verificationStatus: 'verified',
-          provenance: [
-            ...(existing?.provenance ?? []),
-            {
-              source: 'task_outcome',
-              sourceId: lesson.id,
-              timestamp: now,
-              rawText: cluster.representativeGoal,
-              confidence: conf,
-            },
-          ].slice(-10),
+          verificationStatus: 'fact',
+          provenance: provenance.slice(-10),
           version: (existing?.version ?? 0) + 1,
           versionHistory: existing?.versionHistory ?? [],
           contradictions: existing?.contradictions ?? [],

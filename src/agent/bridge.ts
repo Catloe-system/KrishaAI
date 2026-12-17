@@ -21,7 +21,7 @@ import { LiveScreenWatcher } from './vision/liveWatcher';
 import { ScreenUnderstandingService } from './vision/screenUnderstanding';
 import { AmbientScreenGlance } from './vision/ambientGlance';
 import { createLivePerceptionTools } from './vision/liveTools';
-import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
+import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, extractTopicNoteRequest, extractTextFileCreationRequest, extractWhatsAppFileRequest, extractWhatsAppExistingFileRequest, splitIntoClauses, classifyStep, HeuristicPlanner } from './planner';
 import { createOfficeTools } from './office/officeTools';
 import { createCodeReviewTools } from './codeReview/codeReviewTools';
 import { LearningService } from './learning/learningService';
@@ -43,6 +43,7 @@ import { ComputerUseAgent } from './computerUse/computerUseAgent';
 import { createComputerUseTools } from './computerUse/computerUseTools';
 import {
   createComputerAchieveTool,
+  createWhatsAppSendFileTool,
   createKrishaDriver,
   createKrishaVisionCall,
   isScreenGoal,
@@ -659,6 +660,17 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
           .slice(0, 3),
     })
   );
+  registry.registerAll(createWhatsAppSendFileTool({
+    driver: computerAchieveDriver,
+    visionCall: createKrishaVisionCall(),
+    getSignal: achieveSignal,
+    shouldStop: () => emergencyStop.isActive(),
+    lessons: (goal) => learningOrchestrator
+      .retrieveRelevantKnowledge(goal)
+      .map((c) => `${c.label}: ${c.definition}`)
+      .map((s) => s.slice(0, 200))
+      .slice(0, 3),
+  }));
 
   // Long-run autonomy (Phase 19): persistent bounded task sessions over the
   // existing core. Fully event-driven (checkpoints at step boundaries — never
@@ -1078,13 +1090,56 @@ const FS_READ_TOOL_NAMES = new Set(['spreadsheet.read']);
  * NOT: they stay behind the operator confirmation flow and are mirrored only
  * once the operator has approved them (see mirrorPermissions below).
  */
-export async function mirrorScreenObservation(): Promise<void> {
+export async function mirrorScreenObservation(permissions?: PermissionManager): Promise<void> {
   try {
-    await fetch('/api/permissions/session', {
+    const res = await fetch('/api/permissions/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ grant: ['screen.observation'] }),
     });
+    if (permissions && res && typeof res.json === 'function') {
+      const body = await res.json().catch(() => null);
+      const withheld: string[] = Array.isArray(body?.stillRevoked) ? body.stillRevoked.map(String) : [];
+      // The server revoked this domain: keep local state honest instead of
+      // pretending the grant succeeded.
+      if (withheld.includes('screen.observation')) permissions.revoke('screen.observation');
+    }
+  } catch {
+    // The protected tool reports an unreachable server or missing grant.
+  }
+}
+
+/**
+ * Re-establish the interactive-control permissions the operator ALREADY
+ * approved in this browser session. The server keeps session permissions in
+ * memory, so a server restart drops them while the browser still remembers
+ * the approval. Without re-mirroring, the next mouse/keyboard task fails with
+ * 403 permission_denied and the feature appears to stop working.
+ *
+ * Only permissions granted locally are sent. A permission still waiting for
+ * operator confirmation is never mirrored by this helper.
+ */
+export async function mirrorGrantedInteractivePermissions(permissions: PermissionManager): Promise<void> {
+  const granted = (['screen.observation', 'mouse.control', 'keyboard.control'] as const)
+    .filter((p) => permissions.isGranted(p));
+  if (granted.length === 0) return;
+  try {
+    const res = await fetch('/api/permissions/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grant: [...granted] }),
+    });
+    if (res && typeof res.json === 'function') {
+      const body = await res.json().catch(() => null);
+      const withheld: string[] = Array.isArray(body?.stillRevoked) ? body.stillRevoked.map(String) : [];
+      // Revoked server-side: never silently re-grant. Mirror the revocation
+      // locally so the tool reports the permission failure honestly.
+      for (const p of withheld) {
+        if (p === 'screen.observation' || p === 'mouse.control' || p === 'keyboard.control') {
+          permissions.revoke(p);
+        }
+      }
+    }
   } catch {
     // The protected tool reports an unreachable server or missing grant.
   }
@@ -1092,9 +1147,10 @@ export async function mirrorScreenObservation(): Promise<void> {
 
 async function ensureInteractivePermissions(system: AgentSystem, text: string): Promise<void> {
   // The server's session permissions live in memory: a restarted server has
-  // forgotten the grant, so it is re-established before every task. This is
-  // idempotent and covers screen.observation only.
-  await mirrorScreenObservation();
+  // forgotten every browser-approved grant. Re-establish screen observation
+  // and any interactive-control grant the operator already approved locally.
+  await mirrorScreenObservation(system.permissions);
+  await mirrorGrantedInteractivePermissions(system.permissions);
   const needed = new Set<'screen.observation' | 'mouse.control' | 'keyboard.control' | 'filesystem.write' | 'filesystem.read'>();
   // A screen TASK is one closed-loop goal: even when the request splits into
   // clauses ("open Notepad" + "type hello"), the planner turns them into a single
@@ -1102,6 +1158,27 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
   // three interactive domains the explicit request needs (same doctrine as
   // screen observation: the explicit request IS the operator grant).
   if (isComputerAchieveRequest(text)) {
+    needed.add('screen.observation');
+    needed.add('mouse.control');
+    needed.add('keyboard.control');
+  }
+  if (extractTopicNoteRequest(text)) {
+    needed.add('filesystem.write');
+    needed.add('filesystem.read');
+  }
+  if (extractTextFileCreationRequest(text)) {
+    needed.add('filesystem.write');
+    needed.add('filesystem.read');
+  }
+  if (extractWhatsAppFileRequest(text)) {
+    needed.add('filesystem.write');
+    needed.add('filesystem.read');
+    needed.add('screen.observation');
+    needed.add('mouse.control');
+    needed.add('keyboard.control');
+  }
+  if (extractWhatsAppExistingFileRequest(text)) {
+    needed.add('filesystem.read');
     needed.add('screen.observation');
     needed.add('mouse.control');
     needed.add('keyboard.control');
@@ -1145,22 +1222,31 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
   // are mirrored after the operator confirms them, so the server-side session
   // cannot bypass the confirmation gate. A mirror failure remains an honest
   // tool failure when the server enforces the permission.
-  const mirrorPermissions = async (grants: string[]) => {
+  const mirrorPermissions = async (grants: string[], explicit = false) => {
     const mirrorable = grants.filter(
       (p) => p === 'mouse.control' || p === 'keyboard.control' || p === 'screen.observation'
     );
     if (mirrorable.length === 0) return;
     try {
-      await fetch('/api/permissions/session', {
+      const res = await fetch('/api/permissions/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ grant: mirrorable }),
+        body: JSON.stringify({ grant: mirrorable, ...(explicit ? { explicit: true } : {}) }),
       });
+      if (res && typeof res.json === 'function') {
+        const body = await res.json().catch(() => null);
+        const withheld: string[] = Array.isArray(body?.stillRevoked) ? body.stillRevoked.map(String) : [];
+        for (const p of withheld) {
+          if (p === 'mouse.control' || p === 'keyboard.control' || p === 'screen.observation') {
+            permissions.revoke(p);
+          }
+        }
+      }
     } catch {
       // The protected tool reports an unreachable server or missing grant.
     }
   };
-  await mirrorPermissions(grantedNow);
+  await mirrorPermissions(grantedNow, true);
 
   // Sensitive (high/critical-risk) domains need an explicit operator decision
   // before they are granted. Nothing proceeds without approval; a rejection
@@ -1181,7 +1267,7 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
       risk: maxRisk as ToolRiskLevel,
       reason: `This action needs the ${toConfirm.join(', ')} permission(s) to run.`,
     }).then(async (approved) => {
-      if (approved) await mirrorPermissions(toConfirm);
+      if (approved) await mirrorPermissions(toConfirm, true);
       return approved;
     });
     if (confirmed) {
@@ -1199,11 +1285,20 @@ async function ensureInteractivePermissions(system: AgentSystem, text: string): 
   const mirrorable = grantedNow.filter((p) => p === 'screen.observation' || p === 'mouse.control' || p === 'keyboard.control');
   if (mirrorable.length > 0) {
     try {
-      await fetch('/api/permissions/session', {
+      const res = await fetch('/api/permissions/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ grant: mirrorable }),
+        body: JSON.stringify({ grant: mirrorable, explicit: true }),
       });
+      if (res && typeof res.json === 'function') {
+        const body = await res.json().catch(() => null);
+        const withheld: string[] = Array.isArray(body?.stillRevoked) ? body.stillRevoked.map(String) : [];
+        for (const p of withheld) {
+          if (p === 'mouse.control' || p === 'keyboard.control' || p === 'screen.observation') {
+            permissions.revoke(p);
+          }
+        }
+      }
     } catch {
       /* server unreachable — enforcement will fail honestly downstream */
     }

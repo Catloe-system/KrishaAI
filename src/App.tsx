@@ -61,7 +61,7 @@ import {
 } from './utils/fileSystemAccess';
 import { KrishaAvatar, VideoAnimationPose } from './components/KrishaAvatar';
 import { KrixAvatar, startKrixAudioAnalysis, stopKrixAudioAnalysis } from './components/KrixAvatar3D';
-import { createAgentSystem, runAgentTask, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, type AgentSystem } from './agent/bridge';
+import { createAgentSystem, runAgentTask, mirrorGrantedInteractivePermissions, isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, isSystemIntent, isResearchIntent, isSpreadsheetIntent, isPresentationIntent, isCodeReviewIntent, isComputerAchieveRequest, type AgentSystem } from './agent/bridge';
 import { looksLikeReminderRequest } from './agent/reminders/reminderParser';
 import { parseOpenAppGoal } from './agent/computerUseGoal/openAppRecipe';
 import {
@@ -81,9 +81,14 @@ import { setVoiceOutputActivityListener } from './utils/audio';
 import {
   getConversationTurnManager,
   DEFAULT_SESSION_COMMANDS,
+  DEFAULT_WAKE_SESSION_COMMANDS,
   type VoiceSessionDiagnostics,
 } from './utils/conversationTurnManager';
-import { VoiceSessionController } from './utils/voiceSessionController';
+import {
+  VoiceSessionController,
+  VOICE_COMMAND_ENDPOINT_SILENCE_MS,
+  VOICE_WAKE_COMMAND_TIMEOUT_MS,
+} from './utils/voiceSessionController';
 import { getCameraVisionService, deliverWhenNotSpeaking, type CameraStatus } from './utils/cameraVision';
 import { CameraVisionPanel } from './components/CameraVisionPanel';
 import type { WakeWordDiagnosticKind } from './utils/wakeWordListener';
@@ -788,6 +793,12 @@ export default function App() {
           // The server may have been RESTARTED — re-check the authoritative
           // E5 stop state instead of trusting the page's boot-time snapshot.
           void refreshEmergencyStop();
+          // The restarted server also lost its in-memory session permissions.
+          // Re-mirror only grants the operator already approved locally so
+          // computer-control features keep working after the restart.
+          if (agentSystemRef.current?.permissions) {
+            void mirrorGrantedInteractivePermissions(agentSystemRef.current.permissions);
+          }
           break;
         case 'system_resumed':
           activityFeedRef.current?.push('Krix runtime resumed after system sleep.', 'info');
@@ -2815,15 +2826,14 @@ export default function App() {
   const [wakeWordDetectedAlert, setWakeWordDetectedAlert] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState('');
 
-  // ── Two-command voice session ──────────────────────────────────────────────
-  // One wake word opens a session that accepts two consecutive commands; the
-  // counter lives in the turn manager (content-free), this is only the view.
+  // ── One-request wake session ───────────────────────────────────────────────
+  // Each wake word opens one request; the counter lives in the turn manager.
   const [voiceSession, setVoiceSession] = useState<VoiceSessionDiagnostics>({
     state: 'WAKE_WORD_MODE',
     active: false,
     sessionId: 0,
     commandCount: 0,
-    maxCommands: DEFAULT_SESSION_COMMANDS,
+    maxCommands: DEFAULT_WAKE_SESSION_COMMANDS,
     awaitingCommand: 0,
     lastCommandAt: 0,
     completedSessions: 0,
@@ -2851,13 +2861,17 @@ export default function App() {
   useEffect(() => {
     voiceSessionControllerRef.current = new VoiceSessionController({
       sendCommand: (text: string) => sendMessageRef.current(text),
-      maxCommands: DEFAULT_SESSION_COMMANDS,
+      maxCommands: DEFAULT_WAKE_SESSION_COMMANDS,
+      endpointSilenceMs: VOICE_COMMAND_ENDPOINT_SILENCE_MS,
+      wakeCommandTimeoutMs: VOICE_WAKE_COMMAND_TIMEOUT_MS,
+      busyRetryWindowMs: 8000,
       turnManager: getConversationTurnManager(),
-      // A command that arrives while a reply is still being generated must
-      // NOT consume a command slot — the chat pipeline would drop it.
+      // If a reply is still being generated, hold the recognized command
+      // briefly instead of dropping it or consuming its session slot.
       isBusy: () => isLoadingRef.current,
     });
     return () => {
+      voiceSessionControllerRef.current?.stop();
       voiceSessionControllerRef.current = null;
     };
   }, []);
@@ -2883,7 +2897,7 @@ export default function App() {
     setWakeWordDetectedAlert(true);
     setTimeout(() => setWakeWordDetectedAlert(false), 3500);
 
-    // 3. Automatically turn on Krisha! (Play greeting animation and attentive sparkling expression)
+    // 3. Show a visual wake cue without speaking over the user's instruction.
     setIsGreeting(true);
     setForcedPose('waving_greeting');
     setExpression('happy_sparkle');
@@ -2895,46 +2909,10 @@ export default function App() {
       sentiment: 'positive',
     });
 
-    // 4. Open the two-command session and take the command that came with
-    //    the wake word (if any). The controller owns the counter — a new
-    //    wake word always starts a FRESH session.
-    const tookInlineCommand = voiceSessionControllerRef.current?.handleWakeWord(res) ?? false;
-
-    // 5. Only greet when no command arrived with the name.
-    if (!tookInlineCommand) {
-      // She was just called by name: "Krisha!" / "Hey Krisha"
-      const isHindiMode = settings.languagePreference === 'hi';
-      const wakeGreetings = isHindiMode
-        ? [
-            `हाँ जी! मैं यहीं हूँ। बताइए क्या मदद करूँ?`,
-            `जी, मैं सुन रही हूँ! क्या चल रहा है?`,
-            `नमस्ते! मैं बिल्कुल तैयार और जाग रही हूँ।`,
-          ]
-        : [
-            `I'm right here, ${settings.userName || 'darling'}! What can I do for you?`,
-            `Yes! I'm listening~ What's on your mind?`,
-            `Hey ${settings.userName || 'there'}! I'm wide awake and listening.`,
-          ];
-      const randomGreeting = wakeGreetings[Math.floor(Math.random() * wakeGreetings.length)];
-      setLastSpokenText(randomGreeting);
-
-      if (settings.voiceEnabled) {
-        speakKrishaText(
-          randomGreeting,
-          settings.voiceName || 'Aoede',
-          settings.voiceSpeed,
-          () => setIsSpeaking(true),
-          () => setIsSpeaking(false),
-          undefined,
-          settings.languagePreference || 'auto',
-          settings.voicePitch ?? 1.0,
-          settings.voiceEngine || 'auto'
-        );
-      } else {
-        setIsSpeaking(true);
-        setTimeout(() => setIsSpeaking(false), 3000);
-      }
-    }
+    // 4. Open one request for this wake and queue any words spoken inline
+    //    after "Krisha". The controller waits for the speech endpoint before
+    //    handing the complete instruction to chat.
+    voiceSessionControllerRef.current?.handleWakeWord(res);
   };
 
   // Start continuous wake-word ambient listening when enabled

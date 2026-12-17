@@ -89,6 +89,11 @@ import type { VisualInspectionResult } from "./src/agent/spf/visualInspection";
 // another client or integration. Installed before anything can call out.
 import { installSpfOutboundGuard } from "./src/agent/spf/outboundGuard";
 import { appendAuditSyncSafe } from "./serverSafety";
+import {
+  initOperatorAuth,
+  operatorAuthMiddleware,
+  operatorCookieMiddleware,
+} from "./src/server/operatorAuth";
 // Approval Surface — unified operator decisions (browser card + Windows toast)
 // with confidence-gated autonomy. See src/agent/approval/.
 import {
@@ -574,6 +579,13 @@ app.use(createBodySizeGuard(LARGE_BODY_PATHS, 1 * 1024 * 1024, 10 * 1024 * 1024)
 
 app.use(express.json({ limit: "10mb" }));
 
+// Phase 2 — local operator authorization for sensitive routes. The session
+// token is per server boot; the UI receives it as a SameSite=Strict cookie
+// on the app-shell GET, operator tooling presents x-krisha-operator.
+initOperatorAuth();
+app.use(operatorCookieMiddleware);
+app.use(operatorAuthMiddleware);
+
 // E5 M1b — server-side enforcement on EVERY side-effecting route. The
 // browser-side gate is a first filter; this is the authoritative boundary
 // (direct HTTP cannot bypass it). Decision is per-request: rate limit →
@@ -880,6 +892,45 @@ app.post("/api/krisha/learning/forget", (req, res) => {
     }
   }
   res.json({ ok: true, removed });
+});
+
+app.post("/api/krisha/draft-note", async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: 'loopback only' });
+  if (stopKind() === 'ACTIVE_CREDENTIALED' || stopKind() === 'ACTIVE_NO_CREDENTIAL') {
+    return res.status(503).json({ ok: false, error: 'stopped' });
+  }
+  const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 200) : '';
+  if (!rawTopic) return res.status(400).json({ ok: false, error: 'missing topic' });
+
+  const spfCheck = spfFirewall.inspectTextFields(
+    { topic: rawTopic },
+    { destination: 'gemini:draft-note', payloadKind: 'text', transport: 'chat-history' }
+  );
+  spfAuditDurable('/api/krisha/draft-note', 'gemini:draft-note', spfCheck.verdict);
+  if (spfCheck.verdict.decision === 'block') {
+    return res.status(400).json({ ok: false, error: 'topic blocked by screen privacy firewall' });
+  }
+  const cleanTopic = spfCheck.sanitized.topic ?? rawTopic;
+
+  try {
+    const ai = getGenAI();
+    const { text } = await generateContentWithFallback(ai, {
+      contents: `Write a clear, accurate, well-structured plain-text note for Notepad on the topic: "${cleanTopic}".`,
+      systemInstruction:
+        'You are writing a standalone plain-text note to be saved in a .txt file and opened in Windows Notepad. ' +
+        'Use clean plain-text formatting with clear section headings (in UPPERCASE or underlined with ===/---), bullet points (- ), ' +
+        'and concise, informative paragraphs covering: Overview, Key Facts/Causes, Symptoms/Characteristics (if applicable), ' +
+        'and Practical Summary. Do NOT include markdown backticks, HTML, meta-commentary ("Here is your note"), or research audit logs.',
+      temperature: 0.4,
+    });
+    const note = text.trim();
+    if (!note) {
+      return res.status(502).json({ ok: false, error: 'empty note generated' });
+    }
+    res.json({ ok: true, note });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'draft failed' });
+  }
 });
 
 // Google Maps background status
@@ -3710,6 +3761,40 @@ async function runMouseScript(script: string, timeoutMs: number = MOUSE_PS_TIMEO
   }
 }
 
+// When Krisha uses the real desktop mouse, briefly replace Windows' arrow and
+// hand cursors with her neon pointer. This is an idle lease, not a persistent
+// theme change: every subsequent mouse action refreshes it and an inactivity
+// timer reloads the user's normal cursor theme.
+const KRISHA_CURSOR_FILE = path.resolve(process.cwd(), "public", "cursors", "krisha-neon.cur");
+const KRISHA_CURSOR_IDLE_RESET_MS = 15_000;
+const SYSTEM_CURSOR_PINVOKE =
+  `if (-not ([System.Management.Automation.PSTypeName]'W.KrishaCursor').Type) { Add-Type -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern System.IntPtr LoadCursorFromFile(string fileName); [DllImport("user32.dll", SetLastError=true)] public static extern bool SetSystemCursor(System.IntPtr cursor, uint id); [DllImport("user32.dll", SetLastError=true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr vparam, uint flags);' -Name KrishaCursor -Namespace W; }; `;
+let krishaCursorResetTimer: NodeJS.Timeout | null = null;
+
+function powershellSingleQuoted(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function setKrishaCursorScript(): string {
+  const cursorPath = powershellSingleQuoted(KRISHA_CURSOR_FILE);
+  return `${SYSTEM_CURSOR_PINVOKE}try { $cursorFile = '${cursorPath}'; if (Test-Path -LiteralPath $cursorFile) { $arrow = [W.KrishaCursor]::LoadCursorFromFile($cursorFile); $text = [W.KrishaCursor]::LoadCursorFromFile($cursorFile); $hand = [W.KrishaCursor]::LoadCursorFromFile($cursorFile); if ($arrow -ne [IntPtr]::Zero) { [void][W.KrishaCursor]::SetSystemCursor($arrow, 32512) }; if ($text -ne [IntPtr]::Zero) { [void][W.KrishaCursor]::SetSystemCursor($text, 32513) }; if ($hand -ne [IntPtr]::Zero) { [void][W.KrishaCursor]::SetSystemCursor($hand, 32649) } } } catch { Write-Output 'CURSOR_STYLE_SKIPPED' }; `;
+}
+
+function resetKrishaCursorScript(): string {
+  return `${SYSTEM_CURSOR_PINVOKE}[void][W.KrishaCursor]::SystemParametersInfo(0x57, 0, [IntPtr]::Zero, 0); Write-Output 'CURSOR_THEME_RESTORED'`;
+}
+
+function refreshKrishaCursorLease(): void {
+  if (krishaCursorResetTimer) clearTimeout(krishaCursorResetTimer);
+  krishaCursorResetTimer = setTimeout(() => {
+    krishaCursorResetTimer = null;
+    void runMouseScript(resetKrishaCursorScript(), 5000).catch((err) => {
+      console.warn("[computer] Could not restore the Windows cursor theme:", String(err));
+    });
+  }, KRISHA_CURSOR_IDLE_RESET_MS);
+  krishaCursorResetTimer.unref?.();
+}
+
 function clampInt(v: unknown, min: number, max: number): number | null {
   const n = typeof v === "number" ? v : parseFloat(String(v));
   if (!Number.isFinite(n)) return null;
@@ -3810,6 +3895,11 @@ app.post("/api/computer/mouse", async (req, res) => {
         return res.status(400).json({ success: false, errorKind: "invalid_input", error: `Unknown mouse action "${String(action)}"` });
     }
 
+    const usesMousePointer = action === "move" || action === "click" || action === "double_click" || action === "right_click" || action === "scroll" || action === "drag";
+    if (usesMousePointer) {
+      refreshKrishaCursorLease();
+      script = `${setKrishaCursorScript()}${script}`;
+    }
     const stdout = await runMouseScript(script);
 
     if (stdout.includes("POS")) {
@@ -4935,13 +5025,19 @@ app.post("/api/permissions/session", (req, res) => {
     res.status(400).json({ success: false, error: `Not a mirrorable permission: ${unknown.join(", ")}` });
     return;
   }
-  // Revoke first, then grant — a request carrying the same name in both is a
-  // deliberate re-grant. Emergency stop stays authoritative: enforcement also
-  // stop-blocks the side-effecting routes regardless of session grants.
+  // Automatic client mirrors never silently restore a revoked permission.
+  // A grant of a revoked domain is withheld unless the caller marks it as an
+  // explicit operator grant (confirmation approval / explicit request).
+  const explicit = req.body?.explicit === true;
   for (const p of revoke) serverPermissions.revokeSession(p);
-  for (const p of grant) serverPermissions.grantSession(p);
-  appendAuditSyncSafe({ kind: "session_permissions_mirrored", granted: grant, revoked: revoke });
-  res.json({ success: true, granted: grant, revoked: revoke });
+  const granted: string[] = [];
+  const stillRevoked: string[] = [];
+  for (const p of grant) {
+    if (serverPermissions.grantSession(p, { explicit })) granted.push(p);
+    else stillRevoked.push(p);
+  }
+  appendAuditSyncSafe({ kind: "session_permissions_mirrored", granted, revoked: revoke, withheldRevoked: stillRevoked, explicit });
+  res.json({ success: true, granted, revoked: revoke, stillRevoked });
 });
 
 // ---- E5 H4: read-only runtime integrity status (no authorization change) ----
@@ -6326,13 +6422,38 @@ async function startServer() {
     console.log(`Krisha server running on http://${BIND}:${PORT}${BIND === "127.0.0.1" ? " (loopback — E5 D1)" : " (LAN-EXPOSED — explicit KRISHA_BIND override)"}`);
   });
   // Step 1 Background Runtime — single-instance guard: a second Krix server
-  // start must never spawn a duplicate runtime. The port bind is the
-  // authoritative lock; a bind failure reports the running instance and
-  // exits THIS process cleanly (no crash stack, exit code 0 for scripts).
+  // start must never spawn a duplicate runtime. A port conflict is only
+  // treated as an existing Krisha after its health endpoint answers; a stale
+  // or unrelated listener must not be reported as a healthy runtime.
   httpServer.on("error", (err: NodeJS.ErrnoException) => {
     if (err.code === "EADDRINUSE") {
-      console.log(`[runtime] Krisha server is already running on ${BIND}:${PORT} — keeping the existing instance (this duplicate start exits cleanly).`);
-      process.exit(0);
+      void (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2_000);
+        let healthy = false;
+        try {
+          const response = await fetch(`http://${BIND}:${PORT}/api/health`, {
+            method: "GET",
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const body = await response.json() as { status?: string; runtime?: { pid?: number } };
+            healthy = body.status === "ok" && typeof body.runtime?.pid === "number";
+          }
+        } catch {
+          // The port may belong to a stale or unrelated process.
+        } finally {
+          clearTimeout(timer);
+        }
+        if (healthy) {
+          console.log(`[runtime] Healthy Krisha already answers on ${BIND}:${PORT}; not starting a duplicate.`);
+          process.exit(0);
+          return;
+        }
+        console.error(`[runtime] Port ${BIND}:${PORT} is occupied, but its /api/health check failed. Krisha did not start; stop the stale listener or choose another KRISHA_PORT.`);
+        process.exit(1);
+      })();
       return;
     }
     console.error(`[runtime] server listen error: ${err.code ?? err.message}`);

@@ -27,7 +27,7 @@ import { mirrorScreenObservation, runAgentTask } from '../src/agent/bridge';
 
 /* ----------------------------- fetch stub -------------------------------- */
 
-type MirrorCall = { grant: string[]; revoke: string[] };
+type MirrorCall = { grant: string[]; revoke: string[]; explicit: boolean };
 const calls: MirrorCall[] = [];
 
 const realFetch = globalThis.fetch;
@@ -35,7 +35,7 @@ globalThis.fetch = (async (input: any, init: any) => {
   const url = typeof input === 'string' ? input : String(input?.url ?? input);
   if (url.includes('/api/permissions/session')) {
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    calls.push({ grant: body.grant ?? [], revoke: body.revoke ?? [] });
+    calls.push({ grant: body.grant ?? [], revoke: body.revoke ?? [], explicit: body.explicit === true });
     return new Response(JSON.stringify({ success: true }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -155,6 +155,38 @@ await t('APPROVED mouse/keyboard reach the server', async () => {
   assert.equal(grantsOf('mouse.control') >= 1, true, 'mouse.control reached the server after approval');
   assert.equal(grantsOf('keyboard.control') >= 1, true, 'keyboard.control reached the server after approval');
   assert.equal(grantsOf('screen.observation') >= 1, true, 'screen.observation is still mirrored');
+  assert.equal(
+    calls.some((c) => c.grant.includes('mouse.control') && c.explicit),
+    true,
+    'operator approval is mirrored as an explicit grant'
+  );
+});
+
+await t('APPROVED mouse/keyboard are re-mirrored after a server restart', async () => {
+  reset();
+  const { system, permissionConfirmation } = makeSystem();
+
+  // First task: operator approves the control permissions once.
+  const first = runAgentTask(system, 'Open Calculator and do 1+1');
+  for (let i = 0; i < 50 && permissionConfirmation.pending().length === 0; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const pending = permissionConfirmation.pending();
+  assert.equal(pending.length, 1);
+  permissionConfirmation.approve(pending[0].id);
+  await first;
+
+  // Simulate a server restart: server memory is gone. The next task must
+  // re-send the already-approved controls WITHOUT asking the operator again.
+  reset();
+  const second = runAgentTask(system, 'click Save now');
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(permissionConfirmation.pending().length, 0, 'no duplicate confirmation after restart');
+  await second;
+
+  assert.equal(grantsOf('mouse.control') >= 1, true, 'already-approved mouse.control is re-mirrored');
+  assert.equal(grantsOf('keyboard.control') >= 1, true, 'already-approved keyboard.control is re-mirrored');
+  assert.equal(grantsOf('screen.observation') >= 1, true, 'screen.observation is re-mirrored');
 });
 
 await t('REJECTED mouse/keyboard never reach the server', async () => {
@@ -172,6 +204,37 @@ await t('REJECTED mouse/keyboard never reach the server', async () => {
 
   assert.equal(grantsOf('mouse.control'), 0, 'a rejected mouse.control must not be mirrored');
   assert.equal(grantsOf('keyboard.control'), 0, 'a rejected keyboard.control must not be mirrored');
+});
+
+await t('server-revoked permission is withheld and revoked locally, not silently restored', async () => {
+  reset();
+  const saved = globalThis.fetch;
+  const grantedLocally: string[] = [];
+  globalThis.fetch = (async (input: any, init: any) => {
+    const url = typeof input === 'string' ? input : String(input?.url ?? input);
+    if (url.includes('/api/permissions/session')) {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      calls.push({ grant: body.grant ?? [], revoke: body.revoke ?? [], explicit: body.explicit === true });
+      return new Response(
+        JSON.stringify({ success: true, granted: [], stillRevoked: body.grant ?? [] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`unexpected fetch in this test: ${url}`);
+  }) as typeof fetch;
+  try {
+    const { mirrorGrantedInteractivePermissions } = await import('../src/agent/bridge');
+    const permissions = new PermissionManager();
+    permissions.grant('screen.observation');
+    permissions.grant('mouse.control');
+    await mirrorGrantedInteractivePermissions(permissions);
+    assert.equal(permissions.isGranted('mouse.control'), false, 'revoked mouse.control is revoked locally');
+    assert.equal(permissions.isGranted('screen.observation'), false, 'revoked screen.observation is revoked locally');
+    assert.equal(calls.some((c) => c.explicit), false, 'automatic mirror does not request an explicit grant');
+    void grantedLocally;
+  } finally {
+    globalThis.fetch = saved;
+  }
 });
 
 console.log('--- the task itself is not blocked by the mirror ---');

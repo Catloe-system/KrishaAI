@@ -21,6 +21,7 @@ import { selectToolForCapability } from '../src/agent/toolSelector';
 import { AgentCore } from '../src/agent/agentCore';
 import { AgentEventBus } from '../src/agent/events';
 import { TaskStore } from '../src/agent/taskState';
+import { HeuristicPlanner, KRISHA_NOTES_DIR, extractGoal } from '../src/agent/planner';
 import type { EpisodeSink } from '../src/agent/learning';
 import type {
   AcquiredConcept,
@@ -438,6 +439,90 @@ async function run(): Promise<void> {
   // 8c. Analogical transfer to paraphrased goal
   const analog = solver.findAnalogicalWorkflow('tidy up my downloads directory', [baseWorkflow], reg);
   check(analog !== null && analog.workflow.id === 'wf_archive', 'analogical transfer matched paraphrased goal');
+
+  console.log('\nTest 9 — Multi-Step Topic Note in Notepad & Krisha Folder');
+  const notePlanner = new HeuristicPlanner();
+  const notePlan = notePlanner.makePlan(extractGoal('open notepad and write a note on anemia in it'));
+  check(
+    notePlan.steps.length === 4 &&
+      notePlan.steps.map((s) => s.toolName).join(',') ===
+        'note.draft,filesystem.create,filesystem.open_file,chat.report',
+    'generated 4-step executable plan for "open notepad and write a note on anemia in it"'
+  );
+  const createPath = String(notePlan.steps[1].input.path ?? '');
+  check(
+    createPath.startsWith(KRISHA_NOTES_DIR) && createPath.endsWith('.txt'),
+    `note file targeted inside ${KRISHA_NOTES_DIR}`
+  );
+
+  // Execute the 4-step plan end-to-end through AgentCore
+  const noteReg = new ToolRegistry();
+  const writtenFiles = new Map<string, string>();
+  const openedFiles: string[] = [];
+  noteReg.register({
+    name: 'note.draft',
+    description: 'Mock note draft',
+    category: 'communication',
+    capabilities: ['note.draft'],
+    riskLevel: 'low',
+    execute: async () =>
+      ok({
+        output: {
+          summary: 'ANEMIA\n======\n\nAnemia is a condition characterized by low red blood cells or hemoglobin.',
+        },
+      }),
+  });
+  noteReg.register({
+    name: 'filesystem.create',
+    description: 'Mock create',
+    category: 'system',
+    capabilities: ['filesystem.create'],
+    riskLevel: 'low',
+    execute: async (input) => {
+      const p = String(input.path ?? '');
+      writtenFiles.set(p, String(input.content ?? ''));
+      return ok({ output: { path: p, kind: 'file', verified: true } });
+    },
+  });
+  noteReg.register({
+    name: 'filesystem.open_file',
+    description: 'Mock open',
+    category: 'system',
+    capabilities: ['filesystem.open_file'],
+    riskLevel: 'low',
+    execute: async (input) => {
+      openedFiles.push(String(input.path ?? ''));
+      return ok({ output: { opened: true } });
+    },
+  });
+  noteReg.register({
+    name: 'chat.report',
+    description: 'Mock report',
+    category: 'communication',
+    capabilities: ['chat.report'],
+    riskLevel: 'safe',
+    execute: async (input) => ok({ summary: String(input.topic ?? 'done') }),
+  });
+
+  const noteCore = new AgentCore({
+    registry: noteReg,
+    events: new AgentEventBus(),
+    store: new TaskStore(createMemoryStorage()),
+    planner: notePlanner,
+  });
+  const noteTask = await noteCore.submit('open notepad and write a note on anemia in it');
+  check(noteTask.status === 'completed', '4-step Notepad note task completed (not uncertain)');
+  const createdEntry = Array.from(writtenFiles.entries()).find(
+    ([p]) => p.startsWith(KRISHA_NOTES_DIR) && p.endsWith('.txt')
+  );
+  check(
+    createdEntry !== undefined && createdEntry[1].includes('Anemia is a condition'),
+    'researched topic content written into .txt file in Krisha folder'
+  );
+  check(
+    createdEntry !== undefined && openedFiles[0] === createdEntry[0],
+    'created .txt file opened in Notepad via filesystem.open_file'
+  );
 
   console.log(`\nSelf-learning test results: ${passed} passed, 0 failed\n`);
 }

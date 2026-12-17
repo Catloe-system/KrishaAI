@@ -101,16 +101,19 @@ export function buildDecisionPrompt(ctx: DecideContext, maxTextChars = 3000): st
     '{"kind":"done","summary":"what was achieved","evidence":{"quote":"exact on-screen text proving it"}}',
     '{"kind":"blocked","reason":"why you need the user, or why it is impossible"}',
     '',
-    'Actions: {"type":"click","x":0,"y":0,"button":"left","double":false} | {"type":"type","text":"..."} | {"type":"key","keys":"enter"} (chords like "ctrl+l") | {"type":"scroll","dy":-300} | {"type":"wait","ms":500} | {"type":"launch","app":"calculator"} | {"type":"focus","title":"..."}',
+    'Actions: {"type":"move","x":0,"y":0} (move the visible system cursor without clicking) | {"type":"click","x":0,"y":0,"button":"left","double":false} | {"type":"type","text":"..."} | {"type":"key","keys":"enter"} (chords like "ctrl+l") | {"type":"scroll","dy":-300} | {"type":"wait","ms":500} | {"type":"launch","app":"calculator"} | {"type":"focus","title":"..."}',
     '',
     'Rules:',
     '- ONE action per reply. Never put an action and "done" in the same reply.',
     '- After every action you get a fresh screen. Opening an app is NOT finishing the task: keep going until the screen shows the goal achieved, then reply "done".',
+    '- You may use "move" to place the real system cursor on a visible target before clicking. A cursor move is not a click and is not task completion; continue with the requested action and verify its result.',
     '- "done" needs evidence: quote the exact on-screen text that proves the goal is achieved. Do not guess.',
     '- For "type" and "key" always set intoWindow, so input never lands in the wrong window.',
     '- If an action had no visible effect, do something different (focus the window, click the field, wait).',
     '- Use "blocked" only when you need the user (login, captcha, a choice only they can make) or the goal is impossible.',
     '- Never type into a terminal or command prompt, and never enter passwords.',
+    '- For WhatsApp or another messaging app, use only the recipient and exact message or file named in the user request. Verify the chat identity before sending; if multiple chats match, stop and ask the user to choose.',
+    '- Send or attach only the requested payload. Do not add a greeting, explanation, or extra files. Send once, then verify the sent message or attachment is visible in that chat.',
   );
   if (ctx.firstAction) {
     lines.push(

@@ -29,6 +29,18 @@ const IMPERATIVE_VERBS_RE =
 
 const MAX_PLAN_STEPS = 10;
 
+/** Default directory where Krisha stores created notes and text files. */
+export const KRISHA_NOTES_DIR = "C:\\Users\\Expert\\OneDrive\\Documents\\Desktop\\Krisha's folder";
+
+function sanitizeCreatedFileName(rawName: string, fallback: string): string {
+  const leaf = rawName.trim().split(/[\\/]/).pop()?.trim() ?? '';
+  return leaf
+    .replace(/[<>:"|?*\u0000-\u001f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/, '')
+    .slice(0, 100) || fallback;
+}
+
 /** Capabilities the Phase 7 computer-use orchestrator can execute. */
 export const COMPUTER_USE_CAPABILITIES = new Set([
   'computer.click', 'computer.double_click', 'computer.right_click', 'computer.move_cursor',
@@ -148,7 +160,11 @@ export function classifySystemIntent(clause: string): StepClassification | null 
     const type = kindWord === 'file' ? 'file' : 'dir';
     const name = (m[2] ?? (type === 'file' ? 'new-file.txt' : 'new-folder')).trim();
     const location = (m[3] ?? '').trim().replace(/[\\/]+$/, '');
-    const pathValue = location ? `${location}\\${name}` : name;
+    const pathValue = location
+      ? `${location}\\${name}`
+      : type === 'file' && !/[\\/]/.test(name)
+        ? `${KRISHA_NOTES_DIR}\\${name}`
+        : name;
     return {
       toolName: 'filesystem.create',
       capability: 'filesystem.create',
@@ -305,6 +321,17 @@ export function isMultiStepRequest(text: string): boolean {
   // so the computer-use goal runner can drive it to a VERIFIED result instead
   // of a single click/type that merely reports success.
   if (matchScreenGoal(clean)) return true;
+
+  if (
+    extractTextFileCreationRequest(clean) ||
+    extractWhatsAppFileRequest(clean) ||
+    extractWhatsAppExistingFileRequest(clean)
+  ) return true;
+
+  // A TOPIC NOTE request ("write a note on typhoid in notepad") is planned as a
+  // multi-step task (draft, save, open, report) even when it has one clause.
+  // Without this it falls through to inline chat, which can only claim success.
+  if (extractTopicNoteRequest(clean)) return true;
 
   const clauses = splitIntoClauses(clean);
   if (clauses.length < 2) return false;
@@ -601,6 +628,28 @@ function slugifyFileName(topic: string, ext: string): string {
   return `${slug || 'krisha-file'}${ext}`;
 }
 
+/** Pull an explicitly named office file off the front of a create request. */
+function extractNamedOfficeFile(rest: string): { fileName: string; remainder: string } | null {
+  const match = rest.match(/^(?:named|called)\s+(?:"([^"]{1,100})"|'([^']{1,100})'|(.+?))(?=\s+(?:with|having|about|on|of|covering)\b|$)\s*(.*)$/i);
+  const rawName = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+  if (!rawName) return null;
+  return { fileName: rawName, remainder: (match?.[4] ?? '').trim() };
+}
+
+/** Office writers produce modern .xlsx/.pptx files and never overwrite by default. */
+function officeFileName(raw: string, extension: '.xlsx' | '.pptx', fallback: string): string {
+  const leaf = (raw || fallback)
+    .trim()
+    .split(/[\\/]/)
+    .pop()!
+    .replace(/[<>:"|?*\u0000-\u001f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/, '')
+    .slice(0, 100) || fallback;
+  const withoutOfficeExtension = leaf.replace(/\.(?:xlsx?|pptx?)$/i, '');
+  return `${withoutOfficeExtension || fallback.replace(/\.(?:xlsx|pptx)$/i, '')}${extension}`;
+}
+
 export function classifySpreadsheetIntent(clause: string): StepClassification | null {
   const clean = clause.trim();
   if (!clean) return null;
@@ -643,40 +692,45 @@ export function classifySpreadsheetIntent(clause: string): StepClassification | 
   const createMatch = clean.match(/^(?:create|make|build|new|generate)\s+(?:an?\s+|the\s+)?(?:excel|spreadsheet|xlsx)(?:\s+file)?\s*(.*)$/i);
   if (createMatch) {
     const rest = (createMatch[1] ?? '').trim();
+    const named = extractNamedOfficeFile(rest);
+    const remainder = named?.remainder ?? rest;
+    const pathName = named ? officeFileName(named.fileName, '.xlsx', 'krisha-sheet.xlsx') : '';
     // "about X" / "of X" → content generation (online research + local file).
-    const aboutMatch = rest.match(/^(?:(?:named|called)\s+(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls))?|([\w\-.]+\.(?:xlsx|xls)))\s*)?(?:about|on the topic of|with data (?:about|on)|of)\s+(.+)$/i);
+    const aboutMatch = remainder.match(/^(?:about|on the topic of|with data (?:about|on)|of)\s+(.+)$/i);
     if (aboutMatch) {
-      const path = (aboutMatch[1] ?? aboutMatch[2] ?? aboutMatch[3] ?? '').trim();
-      const topic = aboutMatch[4].trim();
+      const topic = aboutMatch[1].trim();
       if (topic) {
         return {
           toolName: 'spreadsheet.generate',
           capability: 'spreadsheet.generate',
           description: `Create a spreadsheet about "${topic.slice(0, 50)}"`,
-          input: { path: path || slugifyFileName(topic, '.xlsx'), topic },
+          input: { path: pathName || slugifyFileName(topic, '.xlsx'), topic },
         };
       }
     }
+
+    // A plain workbook name may precede the optional header definition.
+    const plainPath = !named ? remainder.match(/^([\w .-]+\.(?:xlsx?|xls))(?=\s|$)\s*(.*)$/i) : null;
+    const effectiveRemainder = plainPath ? plainPath[2].trim() : remainder;
+    const effectivePath = pathName || (plainPath ? officeFileName(plainPath[1], '.xlsx', 'krisha-sheet.xlsx') : '');
     // "with columns A, B, C" → deterministic create with a header row.
-    const colMatch = rest.match(/^(?:(?:named|called)\s+)?(?:"([^"]+)"|([\w\-.]+\.(?:xlsx|xls))?)\s*(?:with(?:\s+the)?\s+columns?\s+(.+))?$/i);
-    if (colMatch && (colMatch[1] || colMatch[2] || colMatch[3])) {
-      const path = (colMatch[1] ?? colMatch[2] ?? '').trim();
-      const columns = colMatch[3]
-        ? colMatch[3].split(',').map((c) => c.trim()).filter(Boolean)
+    const columnsMatch = effectiveRemainder.match(/^with(?:\s+the)?\s+columns?\s+(.+)$/i);
+    if (!effectiveRemainder || columnsMatch) {
+      const columns = columnsMatch?.[1]
+        ? columnsMatch[1].split(',').map((c) => c.trim()).filter(Boolean)
         : [];
-      if (path || columns.length > 0) {
-        return {
-          toolName: 'spreadsheet.create',
-          capability: 'spreadsheet.create',
-          description: columns.length > 0
-            ? `Create the spreadsheet ${path || 'krisha-sheet.xlsx'} with columns: ${columns.join(', ')}`
-            : `Create the empty spreadsheet ${path}`,
-          input: {
-            path: path || 'krisha-sheet.xlsx',
-            sheets: [{ name: 'Data', rows: columns.length > 0 ? [columns] : [[]] }],
-          },
-        };
-      }
+      const path = effectivePath || officeFileName('', '.xlsx', 'krisha-sheet.xlsx');
+      return {
+        toolName: 'spreadsheet.create',
+        capability: 'spreadsheet.create',
+        description: columns.length > 0
+          ? `Create the spreadsheet ${path} with columns: ${columns.join(', ')}`
+          : `Create the empty spreadsheet ${path}`,
+        input: {
+          path,
+          sheets: [{ name: 'Data', rows: columns.length > 0 ? [columns] : [[]] }],
+        },
+      };
     }
   }
   return null;
@@ -694,12 +748,20 @@ export function classifyPresentationIntent(clause: string): StepClassification |
   const createMatch = clean.match(/^(?:create|make|build|new|generate)\s+(?:an?\s+|the\s+)?(?:presentation|pptx|ppt|powerpoint(?:\s+presentation)?|slide\s+deck|deck)(?:\s+file)?\s*(.*)$/i);
   if (!createMatch) return null;
   const rest = (createMatch[1] ?? '').trim();
+  const named = extractNamedOfficeFile(rest);
+  const remainder = named?.remainder ?? rest;
+  const pathName = named ? officeFileName(named.fileName, '.pptx', 'krisha-deck.pptx') : '';
+
+  // Allow "create presentation deck.pptx ..." in addition to "named deck".
+  const plainPath = !named ? remainder.match(/^([\w .-]+\.(?:pptx?))(?=\s|$)\s*(.*)$/i) : null;
+  const effectiveRemainder = plainPath ? plainPath[2].trim() : remainder;
+  const effectivePath = pathName || (plainPath ? officeFileName(plainPath[1], '.pptx', 'krisha-deck.pptx') : '');
 
   // Explicit slide titles: "… with slides: Intro; Data; Conclusion"
-  const slidesMatch = rest.match(/^(?:(?:named|called)\s+(?:"([^"]+)"|([\w\-.]+\.(?:pptx))?|([\w\-.]+\.(?:pptx)))\s*)?(?:with\s+slides?\s*[:：]\s*(.+))?$/i);
-  if (slidesMatch && slidesMatch[4]) {
-    const path = (slidesMatch[1] ?? slidesMatch[2] ?? slidesMatch[3] ?? '').trim();
-    const titles = slidesMatch[4]
+  const slidesMatch = effectiveRemainder.match(/^with\s+slides?\s*[:：]\s*(.+)$/i);
+  if (slidesMatch && slidesMatch[1]) {
+    const path = effectivePath || officeFileName('', '.pptx', 'krisha-deck.pptx');
+    const titles = slidesMatch[1]
       .split(/\s*[;]\s*|\s+then\s+/i)
       .map((t) => t.trim())
       .filter(Boolean);
@@ -709,7 +771,7 @@ export function classifyPresentationIntent(clause: string): StepClassification |
         capability: 'presentation.create',
         description: `Create the presentation ${path || 'krisha-deck.pptx'} with ${titles.length} slide(s)`,
         input: {
-          path: path || 'krisha-deck.pptx',
+          path,
           title: titles[0],
           slides: titles.map((t) => ({ title: t, bullets: [] })),
         },
@@ -718,16 +780,33 @@ export function classifyPresentationIntent(clause: string): StepClassification |
   }
 
   // "about X" → content generation. Optional slide count: "with 8 slides about X"
-  const aboutMatch = rest.match(/^(?:(?:named|called)\s+(?:"([^"]+)"|([\w\-.]+\.(?:pptx))?|([\w\-.]+\.(?:pptx)))\s*)?(?:(?:with|having)\s+(\d{1,2})\s+slides?\s+)?(?:about|on|on the topic of|covering)\s+(.+)$/i);
-  if (aboutMatch && aboutMatch[5]) {
-    const path = (aboutMatch[1] ?? aboutMatch[2] ?? aboutMatch[3] ?? '').trim();
-    const slideCount = aboutMatch[4] ? parseInt(aboutMatch[4], 10) : undefined;
-    const topic = aboutMatch[5].trim();
+  const aboutMatch = effectiveRemainder.match(/^(?:(?:with|having)\s+(\d{1,2})\s+slides?\s+)?(?:about|on|on the topic of|covering)\s+(.+)$/i);
+  if (aboutMatch && aboutMatch[2]) {
+    const trailingSlideCount = aboutMatch[2].match(/^(.*?)\s+(?:with|having)\s+(\d{1,2})\s+slides?$/i);
+    const slideCount = aboutMatch[1]
+      ? parseInt(aboutMatch[1], 10)
+      : trailingSlideCount
+        ? parseInt(trailingSlideCount[2], 10)
+        : undefined;
+    const topic = (trailingSlideCount?.[1] ?? aboutMatch[2]).trim();
     return {
       toolName: 'presentation.generate',
       capability: 'presentation.generate',
       description: `Create a presentation about "${topic.slice(0, 50)}"${slideCount ? ` (${slideCount} slides)` : ''}`,
-      input: { path: path || slugifyFileName(topic, '.pptx'), topic, ...(slideCount ? { slides: slideCount } : {}) },
+      input: { path: effectivePath || slugifyFileName(topic, '.pptx'), topic, ...(slideCount ? { slides: slideCount } : {}) },
+    };
+  }
+
+  // A blank PowerPoint still needs a slide before it can be opened as a valid
+  // presentation. Give it a simple title slide, with names preserved.
+  if (!effectiveRemainder) {
+    const path = effectivePath || officeFileName('', '.pptx', 'krisha-deck.pptx');
+    const title = named ? path.replace(/\.pptx$/i, '') : 'Title';
+    return {
+      toolName: 'presentation.create',
+      capability: 'presentation.create',
+      description: `Create an empty presentation file ${path}`,
+      input: { path, title, slides: [{ title }] },
     };
   }
   return null;
@@ -822,7 +901,13 @@ export function isCodeReviewIntent(text: string): boolean {
  * single click/type can never be reported as the completed task.
  */
 const SCREEN_TASK_ACTION_RE =
-  /\b(?:type|enter|click|double[-\s]?click|right[-\s]?click|press|scroll|drag|move|fill|select|copy|paste|save|close|minimi[sz]e|switch|focus|calculate|compute|solve|evaluate|work\s+out|add|subtract|multiply|divide|do)\b/i;
+  /\b(?:type|enter|click|double[-\s]?click|right[-\s]?click|press|scroll|drag|move|fill|select|copy|paste|save|close|minimi[sz]e|switch|focus|calculate|compute|solve|evaluate|work\s+out|add|subtract|multiply|divide|do|send|message|attach|upload|share)\b/i;
+const NEGATED_SCREEN_ACTION_RE =
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:[\w'-]+\s+){0,2}(?:type|enter|click|double[-\s]?click|right[-\s]?click|press|scroll|drag|move|fill|select|copy|paste|save|close|minimi[sz]e|switch|focus|calculate|compute|solve|evaluate|work\s+out|add|subtract|multiply|divide|do|send|message|attach|upload|share)\b[^.!?;\n]*(?:[.!?;]|$)/gi;
+
+function hasPositiveScreenAction(text: string): boolean {
+  return SCREEN_TASK_ACTION_RE.test(text.replace(NEGATED_SCREEN_ACTION_RE, ' '));
+}
 const OPEN_AND_ACT_RE =
   /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:open|launch|start|run)\s+(?:the\s+)?(?:app\s+)?([a-z0-9][a-z0-9 .+_-]{0,40}?)(?:\s+app|\s+application)?\s*(?:,|and(?:\s+then)?|then)\s+(.+)$/i;
 const CALC_ON_SCREEN_RE =
@@ -836,11 +921,16 @@ export function classifyComputerAchieveIntent(clause: string): StepClassificatio
   const text = stripVocativePrefix(clause);
   if (!text) return null;
 
+  // A browser-specific action has its own DOM-aware path. Preserve it when
+  // the request explicitly names a page, tab, or browser; desktop control is
+  // for controls on the live screen outside that browser-specific route.
+  if (/\b(?:page|tab|browser)\b/i.test(text) && classifyBrowserPhrase(text)) return null;
+
   const openAct = OPEN_AND_ACT_RE.exec(text);
   if (openAct) {
     const actionPart = (openAct[2] ?? '').trim();
     if (actionPart && !REPORT_ONLY_RE.test(actionPart)) {
-      const looksLikeScreenAction = SCREEN_TASK_ACTION_RE.test(actionPart) || /\d\s*[-+*/]\s*\d/.test(actionPart);
+      const looksLikeScreenAction = hasPositiveScreenAction(actionPart) || /\d\s*[-+*/]\s*\d/.test(actionPart);
       if (looksLikeScreenAction) {
         return {
           toolName: 'computer.achieve',
@@ -861,8 +951,36 @@ export function classifyComputerAchieveIntent(clause: string): StepClassificatio
     };
   }
 
+  // Route an explicitly targeted UI action through the same closed-loop
+  // runner as larger desktop tasks. A primitive click only confirms that an
+  // input was dispatched; this path re-observes the screen and checks the
+  // requested result before Krisha reports success.
+  const mouseAction = classifyMouseIntent(text);
+  if (
+    mouseAction &&
+    ['computer.click', 'computer.double_click', 'computer.right_click'].includes(mouseAction.toolName)
+  ) {
+    return {
+      toolName: 'computer.achieve',
+      capability: 'computer.achieve',
+      description: `Verify the screen action: ${text.slice(0, 80)}`,
+      input: { goal: text },
+    };
+  }
+
+  // Typing into a named control is a multi-action screen task: locate and
+  // focus the field, enter the text, then check that it landed there.
+  if (/^type\s+(?:"[^"\n]{1,500}"|'[^'\n]{1,500}'|.{1,500}?)\s+into\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:.{1,100})$/i.test(text)) {
+    return {
+      toolName: 'computer.achieve',
+      capability: 'computer.achieve',
+      description: `Enter text into the on-screen control and verify it: ${text.slice(0, 70)}`,
+      input: { goal: text },
+    };
+  }
+
   const explicit = text.match(/^(?:use|control)\s+(?:the|my)\s+(?:computer|pc|desktop)\s+to\s+(.+)$/i);
-  if (explicit && SCREEN_TASK_ACTION_RE.test(explicit[1] ?? '')) {
+  if (explicit && hasPositiveScreenAction(explicit[1] ?? '')) {
     return {
       toolName: 'computer.achieve',
       capability: 'computer.achieve',
@@ -877,16 +995,56 @@ export function classifyComputerAchieveIntent(clause: string): StepClassificatio
 export function isComputerAchieveRequest(text: string): boolean {
   const clean = text.trim();
   if (!clean) return false;
+  // File workflows have their own filesystem tools. In particular, a
+  // negated tail such as "do not send this yet" must not turn file creation
+  // into a generic desktop task.
+  if (
+    extractTextFileCreationRequest(clean) ||
+    extractTopicNoteRequest(clean) ||
+    extractWhatsAppFileRequest(clean) ||
+    extractWhatsAppExistingFileRequest(clean)
+  ) return false;
   if (classifyComputerAchieveIntent(clean)) return true;
+  // Direct in-app actions such as "send this to Alex in WhatsApp" are also
+  // closed-loop screen tasks and need the same session-scoped mouse/keyboard
+  // grants as "open WhatsApp and send this to Alex".
+  if (matchScreenGoal(clean)) return true;
   // A bare "open <app>" (including "open an app called X") is NOT handled by
   // the one-shot app launcher: that path reports success from a protocol click
   // without ever looking at the screen, and never writes an episode. Send it
   // through computer.achieve, whose openAppRecipe verifies the front window.
   if (parseOpenAppGoal(clean)) return true;
   const clauses = splitIntoClauses(clean);
+  // Bundle a sequence of visible screen actions into one goal-runner session
+  // so it can carry screen context forward and verify the final state.
+  if (clauses.length >= 2) {
+    let hasScreenAction = false;
+    const allScreenTask = clauses.every((part) => {
+      if (REPORT_CLAUSE_RE.test(part)) return true;
+      const classified = classifyStep(part);
+      if (!classified) return false;
+      if (classified.toolName === 'computer.achieve') {
+        hasScreenAction = true;
+        return true;
+      }
+      if (['computer.click', 'computer.double_click', 'computer.right_click'].includes(classified.toolName)) {
+        hasScreenAction = true;
+        return true;
+      }
+      // Primitive keyboard clauses are part of the same screen sequence when
+      // another clause is a screen action (e.g. "type hello then click Save").
+      // Keeping them separate made the keyboard input run unverified before
+      // the closed-loop step; the whole sequence must be one goal.
+      if (['computer.type', 'computer.press_key', 'computer.hotkey'].includes(classified.toolName)) {
+        return true;
+      }
+      return classified.toolName === 'app.launch';
+    });
+    if (allScreenTask && hasScreenAction) return true;
+  }
   if (clauses.length >= 2) {
     const first = classifyStep(clauses[0]);
-    if (first?.toolName === 'app.launch' && clauses.slice(1).some((c) => SCREEN_TASK_ACTION_RE.test(c))) return true;
+    if (first?.toolName === 'app.launch' && clauses.slice(1).some(hasPositiveScreenAction)) return true;
   }
   return false;
 }
@@ -936,6 +1094,23 @@ export function isDiagnosticIntent(text: string): boolean {
 export function classifyStep(clause: string): StepClassification | null {
   const text = clause.trim();
   if (!text) return null;
+
+  // These requests are expanded into a dedicated multi-step workflow by
+  // HeuristicPlanner. Keep embedded verbs such as "open it" or "send it" from
+  // being mistaken for an app launch or a standalone screen action here.
+  if (
+    extractTextFileCreationRequest(text) ||
+    extractTopicNoteRequest(text) ||
+    extractWhatsAppFileRequest(text) ||
+    extractWhatsAppExistingFileRequest(text)
+  ) {
+    return {
+      toolName: 'system.note',
+      capability: 'system.note',
+      description: 'Use the dedicated file workflow for this request',
+      input: { text },
+    };
+  }
 
   // 0. Reminder intents run FIRST: "remind me …" is explicit and must never
   //    be hijacked by the filesystem / web / report detectors below. The time
@@ -1054,6 +1229,18 @@ export function classifyStep(clause: string): StepClassification | null {
 
   // 6. Laptop application launch.
   const appCmd = detectAndParseAppLaunchCommand(text);
+  const apparentAppName = appCmd.app?.name ?? appCmd.rawAppName ?? '';
+  if (
+    appCmd.isAppCommand &&
+    /\b(?:file|files|document|documents|folder|directory|path)\b/i.test(apparentAppName) &&
+    !/^\s*file\s+explorer\s*$/i.test(apparentAppName)
+  ) {
+    return {
+      toolName: 'system.note', capability: 'system.note',
+      description: `I need a specific file path to open "${text}"`,
+      input: { text },
+    };
+  }
   if (appCmd.isAppCommand) {
     if (appCmd.action === 'list_apps') {
       return {
@@ -1116,12 +1303,317 @@ export interface Planner {
   proposeAlternative(step: PlanStep, error: string): PlanStep | null;
 }
 
+export function extractTopicNoteRequest(raw: string): { topic: string; openInNotepad: boolean } | null {
+  const text = raw.trim();
+  const hasNotepad = /\bnotepad\b/i.test(text);
+  const m = text.match(
+    /^(?:open\s+notepad\s*(?:,|and|then)?\s*)?(?:(?:create|make|open)\s+(?:a\s+)?(?:new\s+)?(?:txt|text)?\s*file\s*(?:,|and|then)?\s*)?(?:write|draft|make|create)\s+(?:a\s+)?(?:new\s+)?(?:(?:txt|text)\s+)?(?:note|notes|info|information|summary|article|essay|paragraph)?\s*(?:on|about)\s+(.+)$/i
+  );
+  if (!m) return null;
+  const topic = m[1]
+    .replace(/\s+(?:in\s+(?:it|notepad|a\s+new\s+txt\s+file|new\s+txt\s+file|txt\s+file)|into\s+it|there)\s*$/i, '')
+    .replace(/^["']+|["'.!?]+$/g, '')
+    .trim();
+  if (!topic || topic.length > 140) return null;
+  return { topic, openInNotepad: hasNotepad || /\b(?:txt|text)\s*file\b/i.test(text) };
+}
+
+export interface TextFileCreationRequest {
+  fileName: string;
+  content?: string;
+  topic?: string;
+  openAfter: boolean;
+}
+
+/**
+ * Turn an explicit text-file request into a filesystem workflow before the
+ * broader screen/app heuristics see words like "open" or a negated "send".
+ */
+export function extractTextFileCreationRequest(raw: string): TextFileCreationRequest | null {
+  const text = stripVocativePrefix(raw.trim());
+  if (
+    !/\b(?:create|make|write|generate)\b/i.test(text) ||
+    !/\b(?:txt|text)\s+file\b/i.test(text) ||
+    extractWhatsAppFileRequest(text)
+  ) return null;
+
+  const stop = String.raw`(?=\s+(?:containing|with\s+(?:the\s+)?(?:exact\s+)?(?:content|text)|about|on|save|open|and\s+then|then|and\s+tell|tell\s+me|do\s+not|don't|never)\b|[.!?]*$)`;
+  const named = text.match(new RegExp(String.raw`\bfile\s+(?:named|called)\s+["']?([\w .-]+?)${stop}`, 'i'));
+  const safeName = sanitizeCreatedFileName(named?.[1] ?? '', `krisha-note-${Date.now()}`);
+  const fileName = /\.[a-z0-9]{1,8}$/i.test(safeName) ? safeName : `${safeName || 'krisha-note'}.txt`;
+
+  const topicMatch = text.match(/\b(?:note|summary|guide|article|information|info|overview|paragraph)\s+(?:about|on)\s+([\s\S]+?)(?=\s+(?:save|open|and\s+then|then|and\s+tell|tell\s+me|do\s+not|don't|never)\b|[.!?]*$)/i);
+  let topic = topicMatch?.[1]?.trim().replace(/^['"]|['"]$/g, '').replace(/[.!?]+$/, '');
+
+  const contentMatch = text.match(/\b(?:containing|with\s+(?:the\s+)?(?:exact\s+)?(?:content|text))\s*:?\s*([\s\S]+?)(?=\s+(?:save|open|and\s+then|then|and\s+tell|tell\s+me|do\s+not|don't|never)\b|$)/i);
+  let content = contentMatch?.[1]?.trim().replace(/^['"]|['"]$/g, '');
+  // Descriptions such as "containing a concise educational note about X" ask
+  // Krisha to draft X, rather than to put that instruction verbatim in the file.
+  if (content) {
+    const impliedTopic = content.match(/^(?:a\s+)?(?:(?:concise|short|brief|educational|structured)\s+)*(?:plain[- ]text\s+)?(?:note|summary|guide|article|information|overview|paragraph)\s+(?:about|on)\s+(.+)$/i);
+    if (impliedTopic) {
+      topic ??= impliedTopic[1].trim().replace(/^['"]|['"]$/g, '').replace(/[.!?]+$/, '');
+      content = undefined;
+    }
+  }
+  if (topic && topic.length > 140) return null;
+  if (content && content.length > 20_000) return null;
+  const openAfter = /\bopen\b/i.test(text) && /\b(?:file|it|document)\b/i.test(text);
+  return { fileName, ...(content ? { content } : {}), ...(topic ? { topic } : {}), openAfter };
+}
+
+export interface WhatsAppFileRequest {
+  recipient: string;
+  fileName: string;
+  content?: string;
+  topic?: string;
+}
+
+/** Match only explicit create-a-file + send-to-a-named-WhatsApp-chat requests. */
+export function extractWhatsAppFileRequest(raw: string): WhatsAppFileRequest | null {
+  const text = raw.trim();
+  if (!/\bwhats?app\b/i.test(text) || !/\b(?:create|make|write|generate)\b/i.test(text) || !/\bfile\b/i.test(text)) return null;
+  const send = text.match(/\b(?:send|share)\s+(?:(?:it|the file|that file)\s+)?to\s+(?:the\s+chat\s+(?:named\s+)?|chat\s+)?["']?(.+?)["']?\s+(?:on|via|using)\s+whats?app\b/i);
+  if (!send) return null;
+  const recipient = send[1].trim().replace(/[.!?,;]+$/, '');
+  if (!recipient || recipient.length > 80) return null;
+
+  const stopBeforeSend = /\s*(?:,?\s*(?:and\s+then|then|and)\s+)?(?:send|share)\b[\s\S]*$/i;
+  const contentMatch = text.match(/\b(?:with\s+(?:the\s+)?content|containing|with\s+text)\s+["']?([\s\S]+?)["']?(?=\s*(?:,?\s*(?:and\s+then|then|and)\s+)?(?:send|share)\b|$)/i);
+  const topicMatch = text.match(/\b(?:about|on)\s+["']?([\s\S]+?)["']?(?=\s*(?:,?\s*(?:and\s+then|then|and)\s+)?(?:send|share)\b|$)/i);
+  const nameMatch = text.match(/\b(?:create|make|write|generate)\s+(?:a\s+|an\s+|the\s+)?(?:(?:txt|text)\s+)?file\s+(?:named|called)\s+["']?([\w .-]+?)(?:["']?\s+(?:with\s+(?:the\s+)?content|containing|with\s+text|about|on)\b|["']?\s*,?\s*(?:and\s+then|then|and)\s+send\b|$)/i);
+  const safeName = sanitizeCreatedFileName(nameMatch?.[1] ?? '', `krisha-transfer-${Date.now()}`);
+  const fileName = /\.[a-z0-9]{1,8}$/i.test(safeName) ? safeName : `${safeName || 'krisha-transfer'}.txt`;
+  let content = contentMatch?.[1]?.trim().replace(/^['"]|['"]$/g, '');
+  const topic = topicMatch?.[1]?.trim().replace(/^['"]|['"]$/g, '').replace(/[.!?]+$/, '');
+  if (content && content.length > 20_000) return null;
+  let cleanTopic = topic?.replace(stopBeforeSend, '').trim();
+  if (content) {
+    const impliedTopic = content.match(/^(?:a\s+)?(?:(?:concise|short|brief|educational|structured)\s+)*(?:plain[- ]text\s+)?(?:note|summary|guide|article|information|overview|paragraph)\s+(?:about|on)\s+(.+)$/i);
+    if (impliedTopic) {
+      cleanTopic ??= impliedTopic[1].trim().replace(/^['"]|['"]$/g, '').replace(/[.!?]+$/, '');
+      content = undefined;
+    }
+  }
+  // Avoid interpreting the recipient phrase as part of a topic when no
+  // explicit send conjunction separated the clauses.
+  return { recipient, fileName, ...(content ? { content } : {}), ...(!content && cleanTopic ? { topic: cleanTopic } : {}) };
+}
+
+/** Match a follow-up command that sends a previously created named file. */
+export function extractWhatsAppExistingFileRequest(raw: string): Pick<WhatsAppFileRequest, 'recipient' | 'fileName'> | null {
+  const text = raw.trim();
+  if (!/\bwhats?app\b/i.test(text)) return null;
+  // A create-file request is handled by extractWhatsAppFileRequest (create,
+  // open, verify, then send). Without this guard the greedy existing-file
+  // matcher reads "create ... file named X with content ... and send it" as
+  // a send of an already-existing file named "X with content ... and send it",
+  // and the create step is silently dropped from the plan.
+  if (/\b(?:create|make|write|generate)\b/i.test(text) && /\bfile\b/i.test(text)) return null;
+  const destination = text.match(/\b(?:send|share)\b[\s\S]*?\bto\s+(?:the\s+chat\s+(?:named\s+)?|chat\s+)?["']?(.+?)["']?\s+(?:on|via|using)\s+whats?app\b/i);
+  const named = text.match(/\b(?:file|document)\s+(?:named|called)\s+["']?([\w .-]+?)(?:["']?\s+to\s+|["']?\s+(?:on|via)\s+whats?app\b|$)/i);
+  const extensionName = text.match(/\b([\w .-]+\.(?:txt|pdf|docx?|xlsx?|pptx?))\b/i);
+  const rawName = (named?.[1] ?? extensionName?.[1] ?? '').trim().replace(/[. ]+$/, '');
+  const rawRecipient = destination?.[1].trim().replace(/[.!?,;]+$/, '');
+  if (!rawName || !rawRecipient || rawName.length > 100 || rawRecipient.length > 80) return null;
+  const safeName = sanitizeCreatedFileName(rawName, '');
+  const fileName = /\.[a-z0-9]{1,8}$/i.test(safeName) ? safeName : `${safeName}.txt`;
+  return { recipient: rawRecipient, fileName };
+}
+
+function slugifyTopic(topic: string): string {
+  const slug = topic
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return slug || 'note';
+}
+
 export class HeuristicPlanner implements Planner {
   makePlan(goal: AgentGoal): AgentPlan {
     const clauses = splitIntoClauses(goal.rawInput);
     const usableClauses = clauses.length > 0 ? clauses : [goal.rawInput];
     const steps: PlanStep[] = [];
     const now = Date.now();
+
+    // Multi-step topic note workflow (e.g. "open notepad and write a note on anemia in it"):
+    // 1) research/draft info on the topic, 2) save .txt in Krisha's folder,
+    // 3) open the .txt file in Notepad, 4) report completion.
+    const rawText = (goal.rawInput || goal.description || '').trim();
+    const existingWhatsAppFile = extractWhatsAppFileRequest(rawText) ? null : extractWhatsAppExistingFileRequest(rawText);
+    if (existingWhatsAppFile) {
+      const filePath = `${KRISHA_NOTES_DIR}\\${existingWhatsAppFile.fileName}`;
+      steps.push({
+        id: `step_${now}_1`, description: `Open the previously created file ${existingWhatsAppFile.fileName}`,
+        toolName: 'filesystem.open_file', capability: 'filesystem.open_file',
+        input: { path: filePath }, status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_2`, description: `Read ${existingWhatsAppFile.fileName} to confirm it is available`,
+        toolName: 'filesystem.read', capability: 'filesystem.read',
+        input: { path: filePath }, outputKey: 'verifiedTransferFile', status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_3`, description: `Send ${existingWhatsAppFile.fileName} to WhatsApp chat "${existingWhatsAppFile.recipient}"`,
+        toolName: 'whatsapp.send_file', capability: 'whatsapp.send_file',
+        input: { path: filePath, recipient: existingWhatsAppFile.recipient }, status: 'pending', attempts: 0,
+      });
+      return { goal, steps, createdAt: now, revision: 1, objective: `Send ${existingWhatsAppFile.fileName} to ${existingWhatsAppFile.recipient} on WhatsApp` };
+    }
+    const whatsappFileReq = extractWhatsAppFileRequest(rawText);
+    if (whatsappFileReq) {
+      const filePath = `${KRISHA_NOTES_DIR}\\${whatsappFileReq.fileName}`;
+      let stepNumber = 1;
+      if (whatsappFileReq.topic) {
+        steps.push({
+          id: `step_${now}_${stepNumber++}`,
+          description: `Draft file contents about "${whatsappFileReq.topic}"`,
+          toolName: 'note.draft', capability: 'note.draft',
+          input: { topic: whatsappFileReq.topic }, outputKey: 'transferFileDraft', status: 'pending', attempts: 0,
+        });
+      }
+      steps.push({
+        id: `step_${now}_${stepNumber++}`,
+        description: `Create ${whatsappFileReq.fileName} for the WhatsApp handoff`,
+        toolName: 'filesystem.create', capability: 'filesystem.create',
+        input: {
+          path: filePath,
+          type: 'file',
+          content: whatsappFileReq.content ?? (whatsappFileReq.topic ? { $context: 'transferFileDraft.summary' } : `Created by Krisha for ${whatsappFileReq.recipient}.`),
+        },
+        outputKey: 'createdTransferFile', status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_${stepNumber++}`,
+        description: `Open the file Krisha created: ${whatsappFileReq.fileName}`,
+        toolName: 'filesystem.open_file', capability: 'filesystem.open_file',
+        input: { path: { $context: 'createdTransferFile.path' } }, status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_${stepNumber++}`,
+        description: `Read back the created file before sending it`,
+        toolName: 'filesystem.read', capability: 'filesystem.read',
+        input: { path: { $context: 'createdTransferFile.path' } }, outputKey: 'verifiedTransferFile', status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_${stepNumber}`,
+        description: `Send Krisha's created file to the WhatsApp chat "${whatsappFileReq.recipient}"`,
+        toolName: 'whatsapp.send_file', capability: 'whatsapp.send_file',
+        input: { path: { $context: 'createdTransferFile.path' }, recipient: whatsappFileReq.recipient }, status: 'pending', attempts: 0,
+      });
+      return { goal, steps, createdAt: now, revision: 1, objective: `Create, open, verify, and send ${whatsappFileReq.fileName} to ${whatsappFileReq.recipient} on WhatsApp` };
+    }
+
+    const textFileReq = extractTextFileCreationRequest(rawText);
+    if (textFileReq) {
+      const filePath = `${KRISHA_NOTES_DIR}\\${textFileReq.fileName}`;
+      let stepNumber = 1;
+      if (textFileReq.topic) {
+        steps.push({
+          id: `step_${now}_${stepNumber++}`,
+          description: `Draft the requested note about "${textFileReq.topic}"`,
+          toolName: 'note.draft', capability: 'note.draft',
+          input: { topic: textFileReq.topic }, outputKey: 'textFileDraft', status: 'pending', attempts: 0,
+        });
+      }
+      steps.push({
+        id: `step_${now}_${stepNumber++}`,
+        description: `Create ${textFileReq.fileName} in Krisha's folder`,
+        toolName: 'filesystem.create', capability: 'filesystem.create',
+        input: {
+          path: filePath,
+          type: 'file',
+          content: textFileReq.content ?? (textFileReq.topic ? { $context: 'textFileDraft.summary' } : `Created by Krisha.`),
+        },
+        outputKey: 'createdTextFile', status: 'pending', attempts: 0,
+      });
+      if (textFileReq.openAfter) {
+        steps.push({
+          id: `step_${now}_${stepNumber++}`,
+          description: `Open the exact file Krisha created: ${textFileReq.fileName}`,
+          toolName: 'filesystem.open_file', capability: 'filesystem.open_file',
+          input: { path: { $context: 'createdTextFile.path' } }, status: 'pending', attempts: 0,
+        });
+      }
+      steps.push({
+        id: `step_${now}_${stepNumber++}`,
+        description: `Read back ${textFileReq.fileName} to verify its contents`,
+        toolName: 'filesystem.read', capability: 'filesystem.read',
+        input: { path: { $context: 'createdTextFile.path' } }, outputKey: 'verifiedTextFile', status: 'pending', attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_${stepNumber}`,
+        description: `Report the verified path of ${textFileReq.fileName}`,
+        toolName: 'chat.report', capability: 'chat.report',
+        input: {
+          topic: `Created and verified ${filePath}.${textFileReq.openAfter ? ' Sent an open request to its associated app; the visible window was not independently confirmed.' : ''}`,
+        },
+        status: 'pending', attempts: 0,
+      });
+      return { goal, steps, createdAt: now, revision: 1, objective: `Create and verify ${textFileReq.fileName}${textFileReq.openAfter ? ' and open it' : ''}` };
+    }
+
+    const noteReq = extractTopicNoteRequest(rawText);
+    if (noteReq) {
+      const slug = slugifyTopic(noteReq.topic);
+      const shortTs = String(now).slice(-6);
+      const filePath = `${KRISHA_NOTES_DIR}\\${slug}-note-${shortTs}.txt`;
+
+      steps.push({
+        id: `step_${now}_1`,
+        description: `Draft structured note on "${noteReq.topic}"`,
+        toolName: 'note.draft',
+        capability: 'note.draft',
+        input: { topic: noteReq.topic },
+        outputKey: 'topicNote',
+        status: 'pending',
+        attempts: 0,
+      });
+      steps.push({
+        id: `step_${now}_2`,
+        description: `Create "${slug}-note-${shortTs}.txt" in Krisha's folder`,
+        toolName: 'filesystem.create',
+        capability: 'filesystem.create',
+        input: {
+          path: filePath,
+          type: 'file',
+          content: { $context: 'topicNote.summary' },
+        },
+        outputKey: 'createdNoteFile',
+        status: 'pending',
+        attempts: 0,
+      });
+      if (noteReq.openInNotepad) {
+        steps.push({
+          id: `step_${now}_3`,
+          description: `Open "${slug}-note-${shortTs}.txt" in Notepad`,
+          toolName: 'filesystem.open_file',
+          capability: 'filesystem.open_file',
+          input: { path: { $context: 'createdNoteFile.path' } },
+          status: 'pending',
+          attempts: 0,
+        });
+      }
+      steps.push({
+        id: `step_${now}_${noteReq.openInNotepad ? 4 : 3}`,
+        description: `Confirm note on "${noteReq.topic}" saved to Krisha's folder`,
+        toolName: 'chat.report',
+        capability: 'chat.report',
+        input: {
+          topic: `Saved note on ${noteReq.topic} to ${filePath}.${noteReq.openInNotepad ? ' Sent an open request to Notepad; the visible window was not independently confirmed.' : ''}`,
+        },
+        status: 'pending',
+        attempts: 0,
+      });
+      return {
+        goal,
+        steps,
+        createdAt: now,
+        revision: 1,
+        objective: `Write a note on ${noteReq.topic} in ${KRISHA_NOTES_DIR}`,
+      };
+    }
 
     // Screen TASK (e.g. "Open Calculator and do 1+1"): ONE closed-loop
     // `computer.achieve` step owns observation, action, settling and

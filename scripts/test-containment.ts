@@ -719,13 +719,17 @@ async function approvedToken(containment: ThreatContainment, pid = APPROVED_IDEN
 }
 
 // ====================== 12. Runtime integration (isolated server)
+const CONTAINMENT_OPERATOR_TOKEN = 'containment-test-operator-token-0123456789';
 async function req(port: number, rPath: string, method: string, body?: unknown, timeoutMs = 45000): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const r = http.request(`http://127.0.0.1:${port}${rPath}`, {
       agent: false, // fresh connection per request — a keep-alive socket left idle past the server keepAliveTimeout resets mid-request (observed as ECONNRESET)
       method,
-      headers: payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
+      headers: {
+        'x-krisha-operator': CONTAINMENT_OPERATOR_TOKEN,
+        ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+      },
     }, (res) => {
       let b = '';
       res.on('data', (c) => (b += String(c)));
@@ -772,6 +776,7 @@ async function runtimeIntegration(): Promise<void> {
     // Spawned servers get their own recovery-pipe transport so they never
     // race (or starve) the live application for the global pipe name.
     KRISHA_RECOVERY_PIPE_PATH: `\\\\.\\pipe\\krisha-e5-recovery-rt-${process.pid}`,
+    KRISHA_OPERATOR_TOKEN: CONTAINMENT_OPERATOR_TOKEN,
   };
   const startServer = () => {
     const c = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server.ts'], {

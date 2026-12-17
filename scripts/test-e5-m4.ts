@@ -577,9 +577,10 @@ section('H. Live HTTP, UI, and concurrency');
   const hRoots = path.join(tmp, 'h-roots');
   const hStore = path.join(tmp, 'h-store');
   fs.mkdirSync(hRoots, { recursive: true });
+  const OPERATOR_TOKEN = 'e5-m4-operator-token-0123456789abcdef';
   const server = spawn('npx', ['tsx', 'server.ts'], {
     cwd: REPO, shell: true, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, KRISHA_FS_ROOTS: hRoots, KRISHA_SANDBOX_DIR: hStore },
+    env: { ...process.env, KRISHA_FS_ROOTS: hRoots, KRISHA_SANDBOX_DIR: hStore, KRISHA_OPERATOR_TOKEN: OPERATOR_TOKEN },
   });
   let serverLog = '';
   server.stdout?.on('data', (d) => { serverLog += String(d); });
@@ -592,7 +593,7 @@ section('H. Live HTTP, UI, and concurrency');
       try {
         const res = await fetch(`http://127.0.0.1:3000${p}`, {
           method,
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-krisha-operator': OPERATOR_TOKEN },
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.timeout(15_000),
         });
@@ -656,7 +657,7 @@ section('H. Live HTTP, UI, and concurrency');
     // challenge from the previous life must be unknown.
     const server2 = spawn('npx', ['tsx', 'server.ts'], {
       cwd: REPO, shell: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, KRISHA_FS_ROOTS: hRoots, KRISHA_SANDBOX_DIR: hStore },
+      env: { ...process.env, KRISHA_FS_ROOTS: hRoots, KRISHA_SANDBOX_DIR: hStore, KRISHA_OPERATOR_TOKEN: OPERATOR_TOKEN },
     });
     server2.stdout?.on('data', () => { /* drain */ });
     server2.stderr?.on('data', () => { /* drain */ });

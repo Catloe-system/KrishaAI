@@ -93,9 +93,10 @@ import {
   appendAuditSyncSafe,
   serverPermissions,
   stopKind,
+  stopSnapshot,
 } from './serverSafety';
 import { dpapiProtect, dpapiUnprotect, dpapiCurrentSid } from './lpvDpapi';
-import { browserPageState, browserFillFields } from './browserCdp';
+import { browserPageState, browserFillFields, setBrowserTask } from './browserCdp';
 
 // ---------------------------------------------------------------------------
 // Errors — typed kinds so routes never have to guess and logs never need
@@ -123,6 +124,7 @@ export type LpvErrorKind =
   | 'field_not_found'
   | 'field_not_password'
   | 'fill_navigation_detected'
+  | 'locked_during_fill'
   | 'policy_violation'
   | 'emergency_stop_active'
   | 'audit_unavailable';
@@ -574,6 +576,11 @@ let masterKey: Buffer | null = null; // exists ONLY while unlocked
 let subkeys: { enc: Buffer; mac: Buffer } | null = null; // ONLY while unlocked
 let lastActivityAt = 0;
 let fillsInFlight = 0;
+/** Incremented on every lock: an in-flight fill can report lock interference. */
+let lockGeneration = 0;
+/** Injectable fill dispatcher (tests only; defaults to browserFillFields). */
+type FillDispatcher = typeof browserFillFields;
+let fillDispatcher: FillDispatcher = browserFillFields;
 let autoLockTimer: NodeJS.Timeout | null = null;
 let shutdownHooked = false;
 let nowFn: () => number = Date.now; // injectable clock (tests)
@@ -602,12 +609,15 @@ const challenges = new Map<
     createdAt: number;
     expiresAt: number;
     state: 'pending' | 'approved' | 'declined';
+    /** E5 stop generation at creation: a stop + recovery invalidates the
+     *  challenge so pre-stop approvals cannot be redeemed afterwards. */
+    stopGeneration: number;
   }
 >();
 
 const grants = new Map<
   string,
-  { grantId: string; op: 'fill'; entryId: string; origin: string; issuedAt: number; expiresAt: number; used: boolean }
+  { grantId: string; op: 'fill'; entryId: string; origin: string; issuedAt: number; expiresAt: number; used: boolean; stopGeneration: number }
 >();
 
 function vaultFilePath(name: string): string {
@@ -781,6 +791,24 @@ function enterTampered(reason: string): void {
 // ---------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------
+
+function snapshotDoc(): VaultDocument {
+  return JSON.parse(JSON.stringify(doc)) as VaultDocument;
+}
+
+/** Revalidate security state immediately before a vault write and roll the
+ *  in-memory document back if the durable write fails (no partial success). */
+function commitVaultMutation(previousDoc: VaultDocument): void {
+  try {
+    assertStopInactive();
+    assertUnlocked();
+    assertWritableEnvironment();
+    persistVault();
+  } catch (err) {
+    doc = previousDoc;
+    throw err;
+  }
+}
 
 function persistVault(): void {
   if (!doc || !subkeys) throw new LpvError('vault_locked', 'persist requires an unlocked vault');
@@ -1008,6 +1036,7 @@ async function doUnlockVault(): Promise<{ unlocked: boolean; alreadyUnlocked: bo
 }
 
 export function lockVault(reason: string): { locked: boolean } {
+  lockGeneration += 1;
   zeroBuffer(masterKey);
   masterKey = null;
   if (subkeys) {
@@ -1197,6 +1226,11 @@ function assertApprovedForCategory(
       appendLpvAudit({ kind: 'lpv_save_denied', reason: 'approval_invalid', categoryKey, category });
       lerr('approval_invalid', 'the referenced save challenge is not approved');
     }
+    if (c.stopGeneration !== (stopSnapshot().generation ?? 0)) {
+      challenges.delete(approval.challengeId);
+      appendLpvAudit({ kind: 'lpv_save_denied', reason: 'approval_stop_interrupted', categoryKey, category });
+      lerr('approval_invalid', 'the approved save challenge was invalidated by an emergency stop — request a new approval');
+    }
     if (c.expiresAt <= nowFn()) {
       challenges.delete(approval.challengeId);
       appendLpvAudit({ kind: 'lpv_save_denied', reason: 'approval_expired', categoryKey, category });
@@ -1256,10 +1290,11 @@ export function addEntry(
     password: input.password,
     notes: input.notes ?? '',
   });
+  const previousDoc = snapshotDoc();
   doc!.entries.push(entry);
   doc!.generation += 1;
   doc!.updatedAt = now;
-  persistVault();
+  commitVaultMutation(previousDoc);
   noteActivity();
   appendLpvAudit({
     kind: approval.kind === 'policy-auto' ? 'lpv_auto_save' : 'lpv_save',
@@ -1318,6 +1353,7 @@ export function updateEntry(
   const category = classifyCategory(merged.categoryKey, doc!.policy);
   assertApprovedForCategory(category, approval, merged.categoryKey, merged.title);
 
+  const previousDoc = snapshotDoc();
   entry.categoryKey = merged.categoryKey.toLowerCase();
   entry.category = category;
   entry.title = merged.title.trim();
@@ -1332,7 +1368,7 @@ export function updateEntry(
   });
   doc!.generation += 1;
   doc!.updatedAt = entry.updatedAt;
-  persistVault();
+  commitVaultMutation(previousDoc);
   noteActivity();
   appendLpvAudit({
     kind: 'lpv_update',
@@ -1352,10 +1388,11 @@ export function deleteEntry(entryId: string, requester: string): { deleted: bool
   assertWritableEnvironment();
   const idx = doc!.entries.findIndex((e) => e.id === entryId);
   if (idx < 0) lerr('entry_not_found', 'no such vault entry');
+  const previousDoc = snapshotDoc();
   const [removed] = doc!.entries.splice(idx, 1);
   doc!.generation += 1;
   doc!.updatedAt = nowFn();
-  persistVault();
+  commitVaultMutation(previousDoc);
   noteActivity();
   appendLpvAudit({
     kind: 'lpv_delete',
@@ -1400,10 +1437,11 @@ export function setPolicy(
     if (!Number.isFinite(patch.autoLockMs)) lerr('invalid_input', 'autoLockMs must be a number');
     next.autoLockMs = Math.min(AUTO_LOCK_MAX_MS, Math.max(AUTO_LOCK_MIN_MS, Math.round(patch.autoLockMs)));
   }
+  const previousDoc = snapshotDoc();
   doc!.policy = next;
   doc!.generation += 1;
   doc!.updatedAt = nowFn();
-  persistVault();
+  commitVaultMutation(previousDoc);
   noteActivity();
   appendLpvAudit({
     kind: 'lpv_policy_change',
@@ -1486,6 +1524,7 @@ export function createChallenge(
     createdAt: nowFn(),
     expiresAt: nowFn() + CHALLENGE_TTL_MS,
     state: 'pending' as const,
+    stopGeneration: stopSnapshot().generation ?? 0,
   };
   challenges.set(id, challenge);
   appendLpvAudit({ kind: 'lpv_challenge_created', purpose, challengeId: id, requester: challenge.requester });
@@ -1642,6 +1681,11 @@ export async function approveChallenge(
   }
   assertUnlocked(); // approvals operate against the live vault
   assertStopInactive();
+  if (found.stopGeneration !== (stopSnapshot().generation ?? 0)) {
+    challenges.delete(challengeId);
+    appendLpvAudit({ kind: 'lpv_challenge_decision_denied', purpose: found.purpose, challengeId, reason: 'stop_interrupted' });
+    lerr('approval_invalid', 'challenge was invalidated by an emergency stop — request a new approval');
+  }
   if (found.purpose === 'fill') {
     // Approve-and-execute: consume the challenge FIRST (remove-before-execute),
     // then run the pinned fill inside the fill serialization chain.
@@ -1654,9 +1698,14 @@ export async function approveChallenge(
       lerr('invalid_input', 'challenge origin does not match the entry destination');
     }
     assertWritableEnvironment();
-    const outcome = await runFillTracked(() =>
-      executeFillCore(entry!, origin, found.fields!, `approval:${challengeId.slice(0, 24)}`)
-    );
+    const outcome = await runFillTracked(() => {
+      // Re-check security state INSIDE the serialized fill queue: a stop or
+      // lock that happened while this fill waited must refuse the fill.
+      assertStopInactive();
+      assertUnlocked();
+      assertWritableEnvironment();
+      return executeFillCore(entry!, origin, found.fields!, `approval:${challengeId.slice(0, 24)}`);
+    });
     // Keep a METADATA outcome for the requester-side status seam (no grant,
     // no secret). The record lingers until challenge-cap eviction.
     challenges.set(challengeId, {
@@ -1711,6 +1760,9 @@ function issueFillGrant(entryId: string, origin: string, requester: string): str
     issuedAt: nowFn(),
     expiresAt: nowFn() + GRANT_TTL_MS,
     used: false,
+    // Bound to the E5 stop generation: an emergency stop + recovery
+    // invalidates grants issued before the stop.
+    stopGeneration: stopSnapshot().generation ?? 0,
   });
   // Defense in depth: the route ALSO consumes a server-side `once` grant of
   // vault.retrieve, so even a stolen grantId cannot pass the permission
@@ -1856,6 +1908,11 @@ async function doFillEntry(
     appendLpvAudit({ kind: 'lpv_retrieve_denied', reason: 'grant_expired', requester: String(requester ?? '').slice(0, 60) });
     lerr('grant_expired', 'fill grant expired (60 s window)');
   }
+  if (grant.stopGeneration !== (stopSnapshot().generation ?? 0)) {
+    grants.delete(input.grantId);
+    appendLpvAudit({ kind: 'lpv_retrieve_denied', reason: 'grant_stop_interrupted', requester: String(requester ?? '').slice(0, 60) });
+    lerr('grant_invalid', 'fill grant was invalidated by an emergency stop — request a new approval');
+  }
   const entry = doc!.entries.find((e) => e.id === grant.entryId);
   if (!entry) {
     grants.delete(input.grantId);
@@ -1890,6 +1947,9 @@ async function executeFillCore(
     lerr('invalid_input', 'entry has no stored password to fill');
   }
   const specs = fields.map((f) => ({ secret: f.secret, match: f.match, value: valueFor(f.secret) }));
+  const startLockGeneration = lockGeneration;
+  const startStopGeneration = stopSnapshot().generation ?? 0;
+  const taskId = `lpvfill_${nowFn()}_${crypto.randomBytes(4).toString('hex')}`;
 
   try {
     // Advisory pre-check: browser availability ONLY. The AUTHORITATIVE origin
@@ -1920,9 +1980,19 @@ async function executeFillCore(
     // Fill on the PINNED matching-origin page (secrets transit server→CDP
     // only; never into HTTP responses). The expression re-verifies origin.
     // (The `secret` values are echoed from the validated specs — cast is safe.)
+    // Revalidate immediately before dispatch (nothing leaves while locked,
+    // stopped, or in a degraded environment).
+    assertStopInactive();
+    assertUnlocked();
+    assertWritableEnvironment();
     let parsed: { results: FillResult['filled']; finalUrl: string; originRefused?: boolean };
     try {
-      parsed = (await browserFillFields(origin, buildFillExpression(origin, specs))) as {
+      setBrowserTask(taskId);
+      appendLpvAudit({ kind: 'lpv_fill_dispatched', entryId: entry.id, origin });
+      parsed = (await fillDispatcher(origin, buildFillExpression(origin, specs), {
+        stopGeneration: startStopGeneration,
+        taskId,
+      })) as {
         results: FillResult['filled'];
         finalUrl: string;
         originRefused?: boolean;
@@ -1930,9 +2000,23 @@ async function executeFillCore(
       if (!Array.isArray(parsed.results)) throw new Error('bad shape');
     } catch (err) {
       const kind = (err as { kind?: string })?.kind;
-      appendLpvAudit({ kind: 'lpv_fill_refused', reason: kind ?? 'page_evaluation_failed', entryId: entry.id });
+      appendLpvAudit({ kind: 'lpv_fill_refused', reason: kind ?? 'page_evaluation_failed', entryId: entry.id, dispatched: true });
       if (kind === 'origin_mismatch') lerr('origin_mismatch', String((err as Error)?.message || err).slice(0, 140));
-      lerr('page_not_ready', `page fill failed: ${String((err as Error)?.message || err).slice(0, 100)}`);
+      if (kind === 'stop_interrupted') lerr('emergency_stop_active', 'emergency stop changed before typing — nothing was typed');
+      lerr('page_not_ready', `page fill failed (${kind ?? 'error'}): ${String((err as Error)?.message || err).slice(0, 100)}`);
+    } finally {
+      setBrowserTask(null);
+    }
+    // Manual lock or stop that happened AFTER dispatch: the in-page typing
+    // may already have happened locally — report that honestly and refuse
+    // any further bookkeeping/decryption.
+    if (lockGeneration !== startLockGeneration || currentState() !== 'UNLOCKED') {
+      appendLpvAudit({ kind: 'lpv_fill_interrupted', reason: 'locked_during_fill', entryId: entry.id, dispatched: true });
+      lerr('locked_during_fill', 'the vault was locked after the fill was dispatched to the browser — some fields may already have been typed; no further vault operation ran');
+    }
+    if ((stopSnapshot().generation ?? 0) !== startStopGeneration) {
+      appendLpvAudit({ kind: 'lpv_fill_interrupted', reason: 'stop_during_fill', entryId: entry.id, dispatched: true });
+      lerr('emergency_stop_active', 'the emergency stop activated after the fill was dispatched to the browser — some fields may already have been typed; no further vault operation ran');
     }
     if (parsed.originRefused) {
       appendLpvAudit({ kind: 'lpv_fill_refused', reason: 'origin_mismatch', entryId: entry.id });
@@ -1952,12 +2036,22 @@ async function executeFillCore(
       lerr('fill_navigation_detected', 'the page navigated during the fill — operation refused');
     }
 
-    // Retrieval bookkeeping (metadata only).
+    // Retrieval bookkeeping (metadata only): revalidate right before persist
+    // and roll back the in-memory document if the write fails.
+    assertStopInactive();
+    assertUnlocked();
+    assertWritableEnvironment();
+    const previousDoc = snapshotDoc();
     entry.lastRetrievedAt = nowFn();
     entry.retrieveCount += 1;
     doc!.generation += 1;
     doc!.updatedAt = nowFn();
-    persistVault();
+    try {
+      persistVault();
+    } catch (err) {
+      doc = previousDoc;
+      throw err;
+    }
     noteActivity();
     appendLpvAudit({
       kind: 'lpv_retrieve',
@@ -2069,6 +2163,13 @@ export const _lpvTestHooks = {
     let n = 0;
     for (const c of challenges.values()) if (c.state === 'pending') n++;
     return n;
+  },
+  /** Test hook: replace the browser fill dispatcher (simulated fills). */
+  setFillDispatcher(fn: FillDispatcher | null): void {
+    fillDispatcher = fn ?? browserFillFields;
+  },
+  lockGeneration(): number {
+    return lockGeneration;
   },
 };
 

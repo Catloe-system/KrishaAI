@@ -138,6 +138,7 @@ export type StorageProtection = 'full' | 'degraded' | 'unavailable';
 
 const STOP_STATE_FILE = 'stop-state.json';
 const INSTALL_MARKER_FILE = 'install.marker';
+const SESSION_REVOCATIONS_FILE = 'session-revocations.json';
 const AUDIT_DIR = 'audit';
 const AUDIT_FILE = 'server-audit.jsonl';
 
@@ -287,7 +288,12 @@ const protectedInodes = new Set<string>();
 
 function refreshProtectedInodes(): void {
   if (storeRoot === null) return;
-  const candidates = [STATE_FILE(), MARKER_FILE(), path.join(storeRoot, AUDIT_DIR, AUDIT_FILE)];
+  const candidates = [
+    STATE_FILE(),
+    MARKER_FILE(),
+    path.join(storeRoot, SESSION_REVOCATIONS_FILE),
+    path.join(storeRoot, AUDIT_DIR, AUDIT_FILE),
+  ];
   for (const file of candidates) {
     try {
       const st = fs.statSync(file);
@@ -1043,7 +1049,16 @@ function requireActiveState(): StopState {
 export function activateStop(reason: string, source: string): { generation: number; alreadyActive: boolean } {
   const s = requireActiveState();
   if (s.active) return { generation: s.generation, alreadyActive: true };
-  appendAudit({ kind: 'emergency_stop', source, reason: String(reason ?? '').slice(0, 160) });
+  // A stop invalidates every outstanding temporary authorization (scoped
+  // once/task/duration grants, e.g. a vault retrieval capability) so it
+  // cannot be used after recovery without a fresh operator approval.
+  const revokedTemporaryGrants = serverPermissions.revokeAllTemporary();
+  appendAudit({
+    kind: 'emergency_stop',
+    source,
+    reason: String(reason ?? '').slice(0, 160),
+    revokedTemporaryGrants,
+  });
   const next: StopState = {
     ...s,
     generation: s.generation + 1,
@@ -1070,7 +1085,9 @@ export function armStop(code: string, source: string): { generation: number } {
   const s = requireActiveState();
   if (s.active) throw new Error('stop is already active — use set-credential or recover');
   const normalized = assertValidCredential(code);
-  appendAudit({ kind: 'e5_stop_armed', source });
+  // Arming the stop also invalidates every outstanding temporary grant.
+  const revokedTemporaryGrants = serverPermissions.revokeAllTemporary();
+  appendAudit({ kind: 'e5_stop_armed', source, revokedTemporaryGrants });
   const salt = crypto.randomBytes(16).toString('hex');
   const next: StopState = {
     ...s,
@@ -1417,12 +1434,60 @@ class ServerPermissionState {
     return this.session[permission] === true;
   }
 
+  /** Revoke a session permission. Revocation is sticky: an automatic restore
+   *  (no explicit operator grant) must never bring it back. Any scoped grants
+   *  for the same permission are destroyed immediately. */
   revokeSession(permission: string): void {
     this.session[permission] = false;
+    this.revoked.add(permission);
+    this.scoped = this.scoped.filter((g) => g.permission !== permission);
+    this.persistRevocations();
   }
 
-  grantSession(permission: string): void {
+  /** Grant a session permission. Returns false when the permission is revoked
+   *  and the caller did not supply an explicit operator grant. */
+  grantSession(permission: string, opts?: { explicit?: boolean }): boolean {
+    if (this.revoked.has(permission) && opts?.explicit !== true) return false;
+    const hadRevocation = this.revoked.delete(permission);
     this.session[permission] = true;
+    if (hadRevocation) this.persistRevocations();
+    return true;
+  }
+
+  isExplicitlyRevoked(permission: string): boolean {
+    return this.revoked.has(permission);
+  }
+
+  /** Restore persisted revocations at boot. */
+  restorePersistedRevocations(permissions: string[]): void {
+    for (const p of permissions) {
+      if (typeof p !== 'string' || p.length === 0) continue;
+      this.session[p] = false;
+      this.revoked.add(p);
+    }
+  }
+
+  /** Corrupt revocation storage fails closed for the mirrorable interactive
+   *  domains instead of silently restoring them. */
+  failClosedRevocationDomains(): void {
+    for (const p of ['screen.observation', 'mouse.control', 'keyboard.control']) {
+      this.session[p] = false;
+      this.revoked.add(p);
+    }
+    this.persistRevocations();
+  }
+
+  private persistRevocations(): void {
+    if (storeRoot === null) return;
+    try {
+      const fields = { schemaVersion: 1, revoked: [...this.revoked].sort() };
+      const integrity = crypto.createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('hex');
+      durableWrite(path.join(storeRoot, SESSION_REVOCATIONS_FILE), JSON.stringify({ ...fields, integrity }, null, 2));
+      refreshProtectedInodes();
+    } catch (err) {
+      auditDegraded = true;
+      console.error('[E5] failed to persist session revocations:', String((err as Error)?.message || err));
+    }
   }
 
   /** Server-MINTED task identity. Callers cannot choose the ID. Bounded. */
@@ -1467,7 +1532,7 @@ class ServerPermissionState {
       temporary: input.temporary ?? input.scope.kind !== 'session',
     };
     this.scoped.push(grant);
-    this.revoked.delete(input.permission);
+    if (this.revoked.delete(input.permission)) this.persistRevocations();
     return grant;
   }
 
@@ -1523,6 +1588,33 @@ class ServerPermissionState {
 }
 
 export const serverPermissions = new ServerPermissionState();
+
+function loadServerRevocationsSync(): void {
+  if (storeRoot === null) return;
+  const file = path.join(storeRoot, SESSION_REVOCATIONS_FILE);
+  let exists = false;
+  try { exists = fs.existsSync(file); } catch { exists = false; }
+  if (!exists) return;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      schemaVersion?: unknown;
+      revoked?: unknown;
+      integrity?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1 || !Array.isArray(parsed.revoked)) {
+      throw new Error('shape');
+    }
+    if (!parsed.revoked.every((p) => typeof p === 'string')) throw new Error('shape');
+    const fields = { schemaVersion: parsed.schemaVersion, revoked: parsed.revoked };
+    const expected = crypto.createHash('sha256').update(JSON.stringify(fields), 'utf8').digest('hex');
+    if (parsed.integrity !== expected) throw new Error('integrity');
+    serverPermissions.restorePersistedRevocations(parsed.revoked as string[]);
+  } catch (err) {
+    console.error('[E5] session revocations file corrupt — failing closed for mirrored permissions');
+    serverPermissions.failClosedRevocationDomains();
+    appendAuditSyncSafe({ kind: 'e5_session_revocations_corrupt', reason: String((err as Error)?.message || err) });
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Request size guard (M1d) — checked BEFORE body parsing.
@@ -1756,4 +1848,5 @@ export function startRecoveryPipe(): { available: boolean; error?: string } {
 resolveStoreRootSync();
 initStopStateSync();
 loadContainmentApprovalSync();
+loadServerRevocationsSync();
 startRecoveryPipe();

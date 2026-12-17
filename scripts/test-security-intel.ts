@@ -549,13 +549,17 @@ const HEALTHY = {
 }
 
 // ============================================ 7. Runtime integration (isolated server)
+const SECURITY_INTEL_OPERATOR_TOKEN = 'secintel-test-operator-token-0123456789';
 async function req(port: number, rPath: string, method: string, body?: unknown, timeoutMs = 45000): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const r = http.request(`http://127.0.0.1:${port}${rPath}`, {
       agent: false, // fresh connection per request (stale keep-alive sockets reset mid-request)
       method,
-      headers: payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
+      headers: {
+        'x-krisha-operator': SECURITY_INTEL_OPERATOR_TOKEN,
+        ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+      },
     }, (res) => {
       let b = '';
       res.on('data', (c) => (b += String(c)));
@@ -601,6 +605,7 @@ async function runtimeIntegration(): Promise<void> {
     // Spawned servers get their own recovery-pipe transport so they never
     // race (or starve) the live application for the global pipe name.
     KRISHA_RECOVERY_PIPE_PATH: `\\\\.\\pipe\\krisha-e5-recovery-rt-${process.pid}`,
+    KRISHA_OPERATOR_TOKEN: SECURITY_INTEL_OPERATOR_TOKEN,
   };
   let serverLog = '';
   const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server.ts'], {

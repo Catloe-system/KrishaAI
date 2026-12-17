@@ -47,7 +47,7 @@ export function createSafetyTools(deps: SafetyToolsDeps): AgentTool[] {
     {
       name: 'safety.emergency_stop',
       description:
-        'Activate OR deactivate the emergency stop. Activating cancels active tasks, revokes temporary permissions, and blocks new side-effecting actions. Deactivating clears the LOCAL (app-side) stop so permission-checked work can continue; the server-side stop (E5 M1) can only be lifted by the operator recovery CLI with the recovery credential — if the server stop is active, side-effecting server routes remain blocked until then.',
+        'Activate the emergency stop. Activating cancels active tasks, revokes temporary permissions, and blocks new side-effecting actions. Deactivation is never available to the model: only the operator recovery CLI with the recovery credential can lift a stop.',
       category: 'system',
       riskLevel: 'low',
       cost: 'free',
@@ -81,15 +81,13 @@ export function createSafetyTools(deps: SafetyToolsDeps): AgentTool[] {
             },
           };
         }
-        // activate === false — deactivate the LOCAL stop only.
-        emergencyStop.deactivate();
+        // activate === false is always refused: the model holds no deactivation
+        // authority. Recovery is operator-only through the recovery CLI.
         return {
-          success: true,
-          output: {
-            summary: 'Emergency stop deactivated locally. Permission-checked work can resume.',
-            deactivated: true,
-            recovery: 'If the server-side stop is active, side-effecting server routes remain blocked until the operator recovery CLI (krisha-recovery) lifts it.',
-          },
+          success: false,
+          errorKind: 'permission_denied',
+          retryable: false,
+          error: 'emergency stop deactivation is not available to the model — operator recovery CLI with the recovery credential is required',
         };
       },
     },

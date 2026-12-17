@@ -46,9 +46,9 @@ interface DirectChatInputProps {
   wakeWordStatus?: string;
   wakeWordDetected?: boolean;
   liveTranscript?: string;
-  /** Two-command voice session: honest status text (null = wake-word mode). */
+  /** Wake request status text (null = waiting for the wake word). */
   voiceSessionLabel?: string | null;
-  /** True while a two-command voice session is open. */
+  /** True while Krisha is waiting for the instruction after a wake word. */
   voiceSessionActive?: boolean;
   languagePreference?: LanguagePreference;
   onChangeLanguage?: (lang: LanguagePreference) => void;

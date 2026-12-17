@@ -94,5 +94,29 @@ export function boundContextValue(value: unknown): unknown {
   }
   if (serialized === undefined) return undefined;
   if (serialized.length <= MAX_CONTEXT_VALUE_CHARS) return value;
+
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const preserved: Record<string, unknown> = {
+      truncated: true,
+      preview: serialized.slice(0, MAX_PREVIEW_CHARS),
+    };
+    let budget = MAX_CONTEXT_VALUE_CHARS - MAX_PREVIEW_CHARS - 64;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'truncated' || k === 'preview') continue;
+      if (typeof v === 'string') {
+        const sliced = v.slice(0, Math.min(2500, Math.max(0, budget)));
+        if (sliced.length > 0) {
+          preserved[k] = sliced;
+          budget -= sliced.length;
+        }
+      } else if (typeof v === 'number' || typeof v === 'boolean') {
+        preserved[k] = v;
+        budget -= 16;
+      }
+      if (budget <= 0) break;
+    }
+    return preserved;
+  }
+
   return { truncated: true, preview: serialized.slice(0, MAX_PREVIEW_CHARS) };
 }

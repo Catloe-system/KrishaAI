@@ -123,16 +123,29 @@ export class FilesystemService {
     try {
       const r = await this.fs.create(path, type, content);
       if (!r.success || !r.result) throw new Error(r.error ?? 'create failed');
-      // Evidence: re-inspect the created target.
+      // Evidence: re-inspect the created target, and reopen a file with
+      // content to confirm the exact bytes landed (no "write succeeded = done").
       const check = await this.fs.inspect(r.result.path);
       const expectedKind = type === "dir" ? "directory" : "file";
-      const verified = check.success && check.result?.kind === expectedKind;
+      const exists = check.success && check.result?.kind === expectedKind;
+      let contentOk = true;
+      if (exists && type === 'file' && typeof content === 'string') {
+        const readBack = await this.fs.read(r.result.path, 0);
+        contentOk = Boolean(readBack.success && readBack.result && readBack.result.content === content);
+      }
+      const verified = exists && contentOk;
       return this.finish({
         action: 'create',
         path: r.result.path,
         entries: [r.result],
         verified,
-        verificationNote: verified ? `Re-inspected after creation: ${type} exists` : 'Created, but re-inspection could not confirm it',
+        verificationNote: verified
+          ? typeof content === 'string' && type === 'file'
+            ? `Re-inspected and re-read after creation: ${type} exists with the exact content`
+            : `Re-inspected after creation: ${type} exists`
+          : exists
+            ? 'Created, but re-reading the file did not match the requested content'
+            : 'Created, but re-inspection could not confirm it',
         uncertain: !verified,
         summary: `Created ${type} "${r.result.path}".`,
       });

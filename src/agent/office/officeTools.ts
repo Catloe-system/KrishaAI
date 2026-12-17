@@ -85,8 +85,16 @@ function toResult(res: OfficeResponse<Record<string, unknown>>): ToolResult {
   if (!res.success || !res.result) {
     return fail(res.error ?? 'Office operation failed', { errorKind: 'execution_error', retryable: false });
   }
-  const { summary, ...rest } = res.result as { summary?: string };
-  return ok({ output: { summary: summary ?? 'Office file written.', ...rest } });
+  const { summary, ...rest } = res.result;
+  const output = { summary: typeof summary === 'string' ? summary : 'Office file written.', ...rest };
+  if (rest.verified === false) {
+    return fail(`Office file was written, but its verification check failed. ${output.summary}`, {
+      errorKind: 'execution_error',
+      retryable: false,
+      output,
+    });
+  }
+  return ok({ output });
 }
 
 const PATH_TYPES = { path: 'string', overwrite: 'boolean' } as Record<string, 'string' | 'number' | 'boolean' | 'object' | 'array'>;

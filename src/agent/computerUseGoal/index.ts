@@ -68,7 +68,7 @@ export {
   type AchieveResult,
   type AchieveRoute,
 } from './achieve';
-export { createComputerAchieveTool, type ComputerAchieveToolDeps } from './computerAchieveTool';
+export { createComputerAchieveTool, createWhatsAppSendFileTool, type ComputerAchieveToolDeps } from './computerAchieveTool';
 export { createKrishaDriver, type KrishaDriverDeps } from './krishaDriver';
 export { createKrishaVisionCall } from './krishaVision';
 export { readUiaSnapshot, setUiaServerBaseUrl, visibleTextOf, type UiaElement, type UiaSnapshot } from './uiaSnapshot';

@@ -178,9 +178,19 @@ export async function fsReadFile(filePath: string, offset = 0): Promise<{ path: 
 export async function fsCreate(targetPath: string, type: 'file' | 'dir', content?: string): Promise<FsEntry> {
   // E5 M2 — staged create (journal-first, O_EXCL staging, identity-verified
   // commit) through the sandbox core.
-  return type === 'dir'
-    ? sandboxCreateDir(targetPath)
-    : sandboxCreateFile(targetPath, typeof content === 'string' ? content : '');
+  if (type === 'dir') {
+    return sandboxCreateDir(targetPath);
+  }
+  // Ensure Krisha's dedicated notes folder exists via sandboxCreateDir if missing.
+  const resolved = resolveSafePath(targetPath, 'write');
+  const parent = path.dirname(resolved);
+  if (
+    path.basename(parent).toLowerCase() === "krisha's folder" &&
+    !fs.existsSync(parent)
+  ) {
+    sandboxCreateDir(parent);
+  }
+  return sandboxCreateFile(targetPath, typeof content === 'string' ? content : '');
 }
 
 export async function fsRename(fromPath: string, newName: string): Promise<FsEntry> {

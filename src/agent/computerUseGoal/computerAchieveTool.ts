@@ -146,3 +146,53 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
     },
   ];
 }
+
+/**
+ * Dedicated file handoff for WhatsApp. Keeping the recipient and the created
+ * file path as separate, validated inputs lets the planner pass the exact file
+ * it just created, instead of asking Krisha (or an outside operator) to find
+ * and reselect a vaguely described file.
+ */
+export function createWhatsAppSendFileTool(deps: ComputerAchieveToolDeps): AgentTool[] {
+  return [{
+    name: 'whatsapp.send_file',
+    description: 'Attach and send the exact local file supplied by the planner to the named WhatsApp chat. Verify the chat and that the file was sent; never substitute another file or send twice.',
+    category: 'computer',
+    riskLevel: 'medium',
+    cost: 'moderate',
+    reliability: 0.75,
+    capabilities: ['whatsapp.send_file', 'computer.achieve'],
+    permissions: [...COMPUTER_PERMISSIONS],
+    inputSchema: {
+      optional: ['path', 'recipient'],
+      types: { path: 'string', recipient: 'string' } as Record<string, 'string' | 'number' | 'boolean' | 'object' | 'array'>,
+    },
+    verification: {
+      strategy: 'self_reported',
+      description: 'The screen runner must independently confirm the named chat and the exact file in the sent conversation before reporting success.',
+    },
+    timeoutMs: (deps.limits?.maxMs ?? 90_000) + 20_000,
+    retryPolicy: { maxAttempts: 1 },
+    async execute(input, ctx): Promise<ToolResult> {
+      const path = typeof input.path === 'string' ? input.path.trim() : '';
+      const recipient = typeof input.recipient === 'string' ? input.recipient.trim() : '';
+      if (!path || !recipient || /[\r\n]/.test(path + recipient)) {
+        return fail('WhatsApp file sending needs a valid file path and chat name.', { errorKind: 'invalid_input', retryable: false });
+      }
+      const goal = `In WhatsApp, find and verify the chat named "${recipient}". Attach and send exactly this file, and no other file: "${path}". Do not send a text message. Before sending, verify the selected attachment is this file and the chat name is "${recipient}". Send it once, then verify the file appears as sent in that chat. If the chat or attachment is ambiguous, stop without sending and report the issue.`;
+      let result;
+      try {
+        result = await achieveGoal(goal, { ...deps, signal: ctx?.signal ?? deps.getSignal?.() });
+      } catch (err: any) {
+        return fail(`WhatsApp file sending failed: ${String(err?.message || err)}`, { errorKind: 'execution_error', retryable: false });
+      }
+      if (result.status === 'success' && result.verified) {
+        return ok({ output: { summary: result.message, message: result.message, verified: true, verification: result.verification, path, recipient, route: result.route, actions: result.stats.actions, modelCalls: result.stats.modelCalls, durationMs: result.stats.ms, episodeSteps: episodeSteps(result), outcomeLabel: 'verified-pass' } });
+      }
+      const message = result.status === 'success'
+        ? `I could not independently confirm that "${path}" was sent to the WhatsApp chat "${recipient}", so I am not claiming it was sent.`
+        : result.message;
+      return fail(message, { errorKind: result.status === 'success' ? 'verification_failed' : 'execution_error', retryable: false, output: { summary: message, message, verified: false, path, recipient, route: result.route, actions: result.stats.actions, modelCalls: result.stats.modelCalls, durationMs: result.stats.ms, episodeSteps: episodeSteps(result), outcomeLabel: result.status === 'success' ? 'unverified-pass' : 'honest-fail' } });
+    },
+  }];
+}

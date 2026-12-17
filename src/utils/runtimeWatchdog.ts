@@ -15,9 +15,10 @@
  *    supports it, and (b) timer drift — a heartbeat that fires far later
  *    than scheduled means the process was suspended in between. Detection
  *    NEVER wakes the machine: it only notices that Windows resumed it.
- *  - SERVER LOSS/RESTORE: failed heartbeats mark the server unavailable and
- *    back off (30 s → 600 s bounded). The next successful probe reports
- *    restore — including after the server process itself was restarted.
+ *  - SERVER LOSS/RESTORE: one missed probe is treated as transient and gets
+ *    a quick retry. Two consecutive misses mark the server unavailable; later
+ *    probes back off (30 s → 600 s bounded). The next successful probe
+ *    reports restore — including after a server process restart.
  *
  * Recovery actions are delegated to subscribers (App.tsx). The watchdog
  * itself performs no state mutation, restarts no services, and holds no
@@ -48,6 +49,9 @@ export interface RuntimeWatchdogStatus {
 
 const VISIBLE_BEAT_MS = 60_000;
 const HIDDEN_BEAT_MS = 240_000;
+/** Ignore a single missed health check; confirm quickly before surfacing an outage. */
+const SERVER_LOSS_FAILURE_THRESHOLD = 2;
+const TRANSIENT_FAILURE_RECHECK_MS = 5_000;
 /** Backoff schedule for failed probes (bounded). */
 const FAILURE_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000];
 /**
@@ -87,6 +91,7 @@ export class RuntimeWatchdog {
 
   private serverAvailable = true;
   private consecutiveFailures = 0;
+  private firstFailureAt = 0;
   private downtimeStart = 0;
   private downtimeMs = 0;
   private lastOkAt = 0;
@@ -108,7 +113,7 @@ export class RuntimeWatchdog {
     this.running = true;
     this.detachLifecycle = this.attachLifecycleSignals();
     this.detachNetwork = this.attachNetworkSignals();
-    this.scheduleNextBeat(VISIBLE_BEAT_MS);
+    this.scheduleNextBeat(0);
   }
 
   /** Stop everything (React unmount). Idempotent. */
@@ -222,6 +227,7 @@ export class RuntimeWatchdog {
       const wasDown = !this.serverAvailable;
       this.serverAvailable = true;
       this.consecutiveFailures = 0;
+      this.firstFailureAt = 0;
       if (wasDown) {
         this.downtimeMs = this.downtimeStart > 0 ? now - this.downtimeStart : 0;
         this.emit({ kind: 'server_restored', downtimeMs: this.downtimeMs });
@@ -232,9 +238,10 @@ export class RuntimeWatchdog {
     } catch {
       const now = this.opts.now();
       this.consecutiveFailures += 1;
-      if (this.serverAvailable) {
+      if (this.consecutiveFailures === 1) this.firstFailureAt = now;
+      if (this.serverAvailable && this.consecutiveFailures >= SERVER_LOSS_FAILURE_THRESHOLD) {
         this.serverAvailable = false;
-        this.downtimeStart = now;
+        this.downtimeStart = this.firstFailureAt || now;
         this.emit({ kind: 'server_lost', consecutiveFailures: this.consecutiveFailures });
       }
     } finally {
@@ -242,7 +249,7 @@ export class RuntimeWatchdog {
       if (this.running) {
         const backoff =
           this.serverAvailable
-            ? undefined
+            ? this.consecutiveFailures > 0 ? TRANSIENT_FAILURE_RECHECK_MS : undefined
             : FAILURE_BACKOFF_MS[Math.min(this.consecutiveFailures - 1, FAILURE_BACKOFF_MS.length - 1)];
         this.scheduleNextBeat(backoff);
       }

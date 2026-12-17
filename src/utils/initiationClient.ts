@@ -78,6 +78,24 @@ export function isInitiationQuietHour(hour: number, start: number, end: number):
   return s < e ? hour >= s && hour < e : hour >= s || hour < e;
 }
 
+/**
+ * Milliseconds from `nowMs` until the current quiet-hours window ends.
+ * Used to postpone a queued initiation directly to the end of quiet hours
+ * instead of burning many short deferrals (which could exhaust the deferral
+ * budget during an overnight window and drop the record).
+ */
+export function msUntilQuietHoursEnd(nowMs: number, start: number, end: number): number {
+  const s = Math.max(0, Math.min(23, Math.floor(start)));
+  const e = Math.max(0, Math.min(23, Math.floor(end)));
+  if (s === e) return 0;
+  const now = new Date(nowMs);
+  if (!isInitiationQuietHour(now.getHours(), s, e)) return 0;
+  const target = new Date(nowMs);
+  target.setHours(e, 0, 0, 0);
+  if (target.getTime() <= nowMs) target.setDate(target.getDate() + 1);
+  return Math.max(0, target.getTime() - nowMs);
+}
+
 export interface InitiationClientDeps {
   /** Current settings — read fresh on every decision, never cached stale. */
   getSettings: () => InitiationSettings;
@@ -122,8 +140,8 @@ export interface InitiationClientDeps {
   streamUrl?: string;
 }
 
-/** Bounded reconnect attempts — a dead server must not spin the client forever. */
-const MAX_RECONNECT_ATTEMPTS = 12;
+/** Reconnect backoff is capped, and retries continue while the app is open. */
+const MAX_RECONNECT_DELAY_MS = 60_000;
 
 /** Diagnostics for the settings/diagnostics UI. */
 export interface InitiationClientDiagnostics {
@@ -374,7 +392,12 @@ export class InitiationClient {
     // 'disabled' is a standing state, not a transient one — nothing to wait for.
     if (reason !== 'quiet_hours' && reason !== 'user_active' && reason !== 'speaking') return false;
 
-    const delayMs = reason === 'quiet_hours' ? 30 * 60_000 : 10 * 60_000;
+    let delayMs = 10 * 60_000;
+    if (reason === 'quiet_hours') {
+      const s = this.deps.getSettings();
+      const tillEnd = msUntilQuietHoursEnd(this.nowFn(), s.quietStartHour, s.quietEndHour);
+      delayMs = Math.max(30 * 60_000, tillEnd + 60_000);
+    }
     try {
       const deferred = await this.deps.defer(record.id, delayMs);
       return deferred === true;
@@ -398,6 +421,8 @@ export class InitiationClient {
 
     source.addEventListener('ready', () => {
       this.diagnostics.connected = true;
+      this.reconnectAttempts = 0;
+      this.diagnostics.lastError = undefined;
     });
 
     source.addEventListener('initiation', (event) => {
@@ -422,16 +447,19 @@ export class InitiationClient {
     };
   }
 
-  /** Reconnect with bounded exponential backoff. */
+  /**
+   * Reconnect with capped exponential backoff. Retries never stop while the
+   * client is running: a long server outage or sleep/resume must not leave the
+   * autonomous-initiation feature permanently disconnected. The attempt
+   * counter resets when the stream becomes ready again.
+   */
   private scheduleReconnect(): void {
     if (this.stopped) return;
     if (this.reconnectTimer) return;
-    if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-      this.diagnostics.lastError = 'initiation stream could not be re-established';
-      return;
-    }
-    const delay = Math.min(3000 * Math.pow(2, this.reconnectAttempts), 60_000);
+    const exponent = Math.min(this.reconnectAttempts, 10);
+    const delay = Math.min(3000 * Math.pow(2, exponent), MAX_RECONNECT_DELAY_MS);
     this.reconnectAttempts += 1;
+    this.diagnostics.lastError = 'initiation stream disconnected — retrying';
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();

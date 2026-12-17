@@ -215,6 +215,10 @@ export class WakeWordManager {
       rec.maxAlternatives = 1; // Lower alternatives to save RAM and CPU
 
       rec.onstart = () => {
+        // A restarted recognition session starts with a fresh results list,
+        // so the processed-result cursor must go back to the beginning or
+        // new finals (indices 0..N) would be skipped after an auto-restart.
+        this.lastFinalResultIndex = -1;
         if (!this.isKrishaSpeaking || this.bargeInEnabled) {
           this.setStatus('listening');
         }

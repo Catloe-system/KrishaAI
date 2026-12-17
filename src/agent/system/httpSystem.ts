@@ -17,17 +17,24 @@ async function post<T>(action: string, payload: Record<string, unknown> = {}): P
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch(`${BASE_URL}${action}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${BASE_URL}${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      if (controller.signal.aborted) return { success: false, error: 'Request timed out' } as T;
+      return { success: false, error: `Server unreachable: ${String(err?.message || err)}` } as T;
+    }
     if (!res.ok) return { success: false, error: `Server returned HTTP ${res.status}` } as T;
-    return (await res.json()) as T;
-  } catch (err: any) {
-    if (controller.signal.aborted) return { success: false, error: 'Request timed out' } as T;
-    return { success: false, error: `Server unreachable: ${String(err?.message || err)}` } as T;
+    try {
+      return (await res.json()) as T;
+    } catch (err: any) {
+      return { success: false, error: `Server returned an unreadable response: ${String(err?.message || err)}` } as T;
+    }
   } finally {
     clearTimeout(timer);
   }

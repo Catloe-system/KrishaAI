@@ -420,6 +420,42 @@ export function createBrowserTools(memory: MemoryService = getMemoryService()): 
         });
       },
     },
+    {
+      name: 'note.draft',
+      description: 'Draft a clean, structured plain-text note on a topic for saving to a .txt file.',
+      category: 'communication',
+      riskLevel: 'low',
+      cost: 'cheap',
+      reliability: 0.9,
+      capabilities: ['note.draft'],
+      permissions: [],
+      inputSchema: { required: ['topic'], types: { topic: 'string' } },
+      verification: { strategy: 'state_check', description: 'Verified that non-empty note text was drafted.' },
+      // The draft calls the Gemini model with a multi-model fallback; a slow
+      // model response must not be cut off by the 30s core default. Observed
+      // response times on a loaded machine exceed 110s.
+      timeoutMs: 180_000,
+      async execute(input): Promise<ToolResult> {
+        const topic = String(input.topic ?? '').trim();
+        if (!topic) return fail('note.draft requires a topic', { retryable: false });
+        try {
+          const resp = await fetch('/api/krisha/draft-note', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ topic }),
+          });
+          const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; note?: string; error?: string };
+          if (!resp.ok || !data.ok || !data.note) {
+            return fail(data.error || `draft-note failed (${resp.status})`, { retryable: true });
+          }
+          return ok({
+            output: { summary: data.note, topic, verified: true },
+          });
+        } catch (err) {
+          return fail(err instanceof Error ? err.message : String(err), { retryable: true });
+        }
+      },
+    },
   ];
 
   return tools;

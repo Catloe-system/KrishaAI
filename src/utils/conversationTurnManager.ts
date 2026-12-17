@@ -42,6 +42,8 @@ export type VoiceSessionState =
 
 /** Default number of commands one wake word unlocks. */
 export const DEFAULT_SESSION_COMMANDS = 2;
+/** Alexa-style wake flow: one request is accepted for each wake word. */
+export const DEFAULT_WAKE_SESSION_COMMANDS = 1;
 
 /** Minimum length of an utterance that may be accepted as a session command. */
 export const MIN_SESSION_COMMAND_CHARS = 2;

@@ -14,12 +14,29 @@ import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { stopSnapshot } from './serverSafety';
 
-const CDP_PORT = 9223;
+// Phase 2: the browser debug endpoint no longer uses a fixed, predictable
+// port. Chrome picks an ephemeral port (`--remote-debugging-port=0`), binds
+// loopback explicitly, and reports the chosen port + WS path in the private
+// profile's DevToolsActivePort file. Other local processes cannot assume the
+// endpoint address, and the profile directory is deleted on stop.
+const LEGACY_CDP_PORT = 9223;
 const CDP_HTTP_TIMEOUT_MS = 5000;
 
 let browserProc: ReturnType<typeof spawn> | null = null;
 let browserWs: WebSocket | null = null;
+let cdpPort: number | null = null;
+let browserProfileDir: string | null = null;
+/** Incremented on every stop/launch so stale operations can be rejected. */
+let browserSessionGeneration = 0;
+/** Task binding for browser sessions (set by the caller around a task). */
+let browserTaskId: string | null = null;
+export function setBrowserTask(taskId: string | null): void { browserTaskId = taskId; }
+export function browserSessionInfo(): { generation: number; port: number | null; taskId: string | null } {
+  return { generation: browserSessionGeneration, port: cdpPort, taskId: browserTaskId };
+}
+let browserWsTaskId: string | null = null;
 let wsMessageId = 0;
 const pendingWs = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 const EVENT_BUFFER: any[] = [];
@@ -58,11 +75,23 @@ async function httpJson(url: string, method = 'GET'): Promise<any> {
 }
 
 async function isAlive(): Promise<boolean> {
+  if (!cdpPort) return false;
   try {
-    await httpJson(`http://127.0.0.1:${CDP_PORT}/json/version`);
+    await httpJson(`http://127.0.0.1:${cdpPort}/json/version`);
     return true;
   } catch {
     return false;
+  }
+}
+
+function readDevToolsPort(profileDir: string): number | null {
+  try {
+    const raw = fs.readFileSync(path.join(profileDir, 'DevToolsActivePort'), 'utf8');
+    const first = raw.split(/\r?\n/)[0]?.trim();
+    const port = Number(first);
+    return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
+  } catch {
+    return null;
   }
 }
 
@@ -87,10 +116,12 @@ async function ensureBrowser(): Promise<string> {
     if (!exe) {
       throw new Error('No Chrome or Edge installation found for browser automation');
     }
-    const profileDir = path.join(os.tmpdir(), 'krisha-browser-profile');
-    fs.mkdirSync(profileDir, { recursive: true });
-    browserProc = spawn(exe, [
-      `--remote-debugging-port=${CDP_PORT}`,
+    // Unique throwaway profile per launch (removed on stop).
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krisha-browser-profile-'));
+    browserProfileDir = profileDir;
+    const proc = spawn(exe, [
+      '--remote-debugging-port=0',
+      '--remote-debugging-address=127.0.0.1',
       `--user-data-dir=${profileDir}`,
       '--headless=new',
       '--no-first-run',
@@ -98,29 +129,51 @@ async function ensureBrowser(): Promise<string> {
       '--window-size=1280,800',
       'about:blank',
     ], { stdio: 'ignore', windowsHide: true });
-    browserProc.on('exit', () => {
-      browserProc = null;
-      try { browserWs?.close(); } catch { /* ignore */ }
-      browserWs = null;
+    browserProc = proc;
+    proc.on('exit', () => {
+      // Only the CURRENT browser may clear shared state: a dying old browser
+      // must never clobber a freshly launched replacement.
+      if (browserProc === proc) {
+        browserProc = null;
+        cdpPort = null;
+        try { browserWs?.close(); } catch { /* ignore */ }
+        browserWs = null;
+        cleanupProfileDir(profileDir);
+      }
     });
-    // Wait for the debug endpoint.
+    // Wait for the debug endpoint (port reported in DevToolsActivePort).
     let up = false;
-    for (let i = 0; i < 30; i++) {
-      if (await isAlive()) { up = true; break; }
-      await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 40; i++) {
+      const port = readDevToolsPort(profileDir);
+      if (port) {
+        cdpPort = port;
+        if (await isAlive()) { up = true; break; }
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
-    if (!up) throw new Error('Browser debug endpoint did not come up');
+    if (!up) {
+      try { proc.kill(); } catch { /* ignore */ }
+      cleanupProfileDir(profileDir);
+      cdpPort = null;
+      throw new Error('Browser debug endpoint did not come up');
+    }
   }
 
-  const version = await httpJson(`http://127.0.0.1:${CDP_PORT}/json/version`);
+  if (!cdpPort) throw new Error('Browser debug endpoint unavailable');
+  const version = await httpJson(`http://127.0.0.1:${cdpPort}/json/version`);
   const wsUrl: string = version.webSocketDebuggerUrl;
-  browserWs = new WebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  // Local CDP control channel marker: exempt from WebSocket content screening
+  // (loopback browser control; LPV fill scripts must reach the pinned page).
+  (ws as unknown as { __krishaLocalCdpWs?: boolean }).__krishaLocalCdpWs = true;
+  browserWsTaskId = browserTaskId;
+  browserWs = ws;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Browser WebSocket connect timed out')), 5000);
-    browserWs!.onopen = () => { clearTimeout(timer); resolve(); };
-    browserWs!.onerror = () => { clearTimeout(timer); reject(new Error('Browser WebSocket failed')); };
+    ws.onopen = () => { clearTimeout(timer); resolve(); };
+    ws.onerror = () => { clearTimeout(timer); reject(new Error('Browser WebSocket failed')); };
   });
-  browserWs.onmessage = (event) => {
+  ws.onmessage = (event) => {
     try {
       const msg = JSON.parse(String(event.data));
       if (msg.id && pendingWs.has(msg.id)) {
@@ -144,7 +197,9 @@ async function ensureBrowser(): Promise<string> {
       }
     } catch { /* ignore malformed */ }
   };
-  browserWs.onclose = () => { browserWs = null; };
+  ws.onclose = () => {
+    if (browserWs === ws) browserWs = null;
+  };
   return 'connected';
 }
 
@@ -265,67 +320,121 @@ export async function browserListTabs(): Promise<{ id: string; title: string; ur
     .map((t: any) => ({ id: t.targetId, title: t.title, url: t.url }));
 }
 
-export async function browserStop(): Promise<void> {
-  try { browserWs?.close(); } catch { /* ignore */ }
-  browserWs = null;
-  if (browserProc) {
-    try { browserProc.kill(); } catch { /* ignore */ }
-    browserProc = null;
-    // CDP race repair: kill() is asynchronous — a following ensureBrowser()
-    // could see the port still listening (or a WS still half-open to the
-    // dying process) and race the shutdown, producing nondeterministic
-    // "no open page" refusals. Bounded wait until the debug port is free.
-    for (let i = 0; i < 20; i++) {
-      let up = false;
-      try {
-        up = await isAlive();
-      } catch {
-        up = false;
-      }
-      if (!up) return;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
+function cleanupProfileDir(dir: string | null): void {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  } catch { /* best effort — temp profile cleanup */ }
 }
 
-/** Test/maintenance hook: additionally kills a STALE Krisha-controlled
- *  browser left on the debug port by a crashed previous process (matched by
- *  the listener PID of OUR debug port only — never a blanket process kill).
- *  Guarantees a fresh browser and fresh tabs for repeatable suite runs. */
-export async function browserHardReset(): Promise<void> {
-  await browserStop();
-  let alive = true;
-  try {
-    alive = await isAlive();
-  } catch {
-    alive = false;
-  }
-  if (!alive) return;
+async function cdpPortListenerPids(port: number | null): Promise<string[]> {
+  if (!port) return [];
   try {
     const { execFile } = await import('child_process');
     const { promisify } = await import('util');
     const run = promisify(execFile);
-    // Find the PID listening on OUR debug port (CDP_PORT) and kill exactly that PID.
     const { stdout } = await run('netstat', ['-ano', '-p', 'TCP']);
-    const line = stdout
-      .split(/\r?\n/)
-      .find((l) => l.includes(`:${CDP_PORT}`) && /LISTENING/i.test(l));
-    const pid = line?.trim().split(/\s+/).pop();
-    if (pid && /^\d+$/.test(pid)) {
-      await run('taskkill', ['/F', '/PID', pid]);
+    const pids = new Set<string>();
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.includes(`:${port}`) || !/LISTENING/i.test(line)) continue;
+      const pid = line.trim().split(/\s+/).pop();
+      if (pid && /^\d+$/.test(pid)) pids.add(pid);
     }
-  } catch { /* best effort — isAlive re-checks below */ }
-  // Bounded wait until the port is actually free.
-  for (let i = 0; i < 20; i++) {
+    return [...pids];
+  } catch {
+    return [];
+  }
+}
+
+async function waitPortDown(port: number | null, maxChecks = 20): Promise<boolean> {
+  for (let i = 0; i < maxChecks; i++) {
+    if (!port) return true;
     let up = false;
     try {
-      up = await isAlive();
+      await httpJson(`http://127.0.0.1:${port}/json/version`);
+      up = true;
     } catch {
       up = false;
     }
-    if (!up) return;
+    if (!up) return true;
     await new Promise((r) => setTimeout(r, 250));
   }
+  return false;
+}
+
+export async function browserStop(): Promise<void> {
+  // Bump the session generation FIRST: any in-flight operation captured the
+  // previous generation and will reject as stale instead of acting on a new
+  // browser session.
+  browserSessionGeneration += 1;
+  const port = cdpPort;
+  cdpPort = null;
+  const profileDir = browserProfileDir;
+  browserProfileDir = null;
+  const ws = browserWs;
+  browserWs = null;
+  try { ws?.close(); } catch { /* ignore */ }
+  for (const [id, p] of [...pendingWs]) {
+    clearTimeout(p.timer);
+    pendingWs.delete(id);
+    p.reject(new Error('Browser stopped'));
+  }
+  for (const w of [...eventWaiters]) {
+    clearTimeout(w.timer);
+    eventWaiters.delete(w);
+    w.resolve(null);
+  }
+  const proc = browserProc;
+  browserProc = null;
+  if (proc) {
+    try {
+      if (process.platform === 'win32' && proc.pid) {
+        const { execFile } = await import('child_process');
+        const { promisify } = await import('util');
+        const run = promisify(execFile);
+        try {
+          await run('taskkill', ['/F', '/T', '/PID', String(proc.pid)]);
+        } catch {
+          try { proc.kill(); } catch { /* ignore */ }
+        }
+      } else {
+        proc.kill();
+      }
+    } catch { /* ignore */ }
+  }
+  // Kill is asynchronous — wait until the debug port is free. If the launcher
+  // exited but a browser/child still listens on OUR per-launch port, kill
+  // exactly that listener PID so the next fill cannot reach the old session.
+  if (!(await waitPortDown(port))) {
+    for (const pid of await cdpPortListenerPids(port)) {
+      try {
+        const { execFile } = await import('child_process');
+        const { promisify } = await import('util');
+        const run = promisify(execFile);
+        await run('taskkill', ['/F', '/T', '/PID', pid]);
+      } catch { /* best effort */ }
+    }
+    await waitPortDown(port);
+  }
+  // Legacy fixed-port cleanup: a browser left on the old fixed port by a
+  // previous Krisha build is killed so the predictable endpoint is closed.
+  for (const pid of await cdpPortListenerPids(LEGACY_CDP_PORT)) {
+    try {
+      const { execFile } = await import('child_process');
+      const { promisify } = await import('util');
+      const run = promisify(execFile);
+      await run('taskkill', ['/F', '/T', '/PID', pid]);
+    } catch { /* best effort */ }
+  }
+  await waitPortDown(LEGACY_CDP_PORT, 4);
+  cleanupProfileDir(profileDir);
+}
+
+/** Test/maintenance hook: kills a STALE Krisha-controlled browser left on the
+ *  legacy fixed debug port by a crashed previous process. Guarantees a fresh
+ *  browser and fresh tabs for repeatable suite runs. */
+export async function browserHardReset(): Promise<void> {
+  await browserStop();
 }
 
 /** Script that extracts a bounded, structured page-state snapshot. */
@@ -373,18 +482,47 @@ function fillError(kind: string, message: string): Error {
   return err;
 }
 
+export interface BrowserFillBinding {
+  /** E5 stop generation observed before the fill was authorized. */
+  stopGeneration?: number;
+  /** Task identity the browser session must be bound to. */
+  taskId?: string;
+}
+
 export async function browserFillFields(
   expectedOrigin: string,
-  fillScript: string
+  fillScript: string,
+  binding?: BrowserFillBinding
 ): Promise<{ results: Array<{ secret: string; filled: boolean; matched?: string; reason?: string }>; finalUrl: string }> {
+  const sessionGeneration = browserSessionGeneration;
+  const assertSessionCurrent = (): void => {
+    if (browserSessionGeneration !== sessionGeneration) {
+      throw fillError('stale_session', 'the browser session was stopped or replaced');
+    }
+    if (binding?.taskId !== undefined) {
+      if (browserTaskId !== binding.taskId) {
+        throw fillError('stale_task', 'the browser session is bound to a different task');
+      }
+    }
+    if (binding?.stopGeneration !== undefined) {
+      const current = stopSnapshot().generation ?? 0;
+      if (current !== binding.stopGeneration) {
+        throw fillError('stop_interrupted', 'the emergency stop state changed after this fill was authorized');
+      }
+    }
+  };
   await ensureBrowser();
+  assertSessionCurrent();
+  if (binding?.taskId !== undefined) browserWsTaskId = binding.taskId;
   const targets = await cdpSend('Target.getTargets');
+  assertSessionCurrent();
   const pages = (targets.targetInfos || []).filter((t: any) => t.type === 'page').slice(0, FILL_PROBE_LIMIT);
   if (pages.length === 0) {
     throw fillError('page_not_ready', 'no open page in the Krisha-controlled browser');
   }
   for (const page of pages) {
     try {
+      assertSessionCurrent();
       const attached = await cdpSend('Target.attachToTarget', { targetId: page.targetId, flatten: true });
       const sessionId: string = attached.sessionId;
       const probe = await cdpSend('Runtime.evaluate', {
@@ -402,6 +540,8 @@ export async function browserFillFields(
         if (parsed.ready !== 'complete') {
           throw fillError('page_not_ready', 'the matching page has not finished loading');
         }
+        // Revalidate session/task/stop immediately BEFORE typing.
+        assertSessionCurrent();
         // Pinned session: the fill expression runs on THIS page only. The
         // expression re-verifies location.origin atomically with the typing.
         const result = await cdpSend('Runtime.evaluate', {

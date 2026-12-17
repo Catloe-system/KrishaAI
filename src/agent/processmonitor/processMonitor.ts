@@ -106,6 +106,8 @@ export interface ProcessMonitorOptions {
   heartbeatTimeoutMs?: number;
   /** Re-arm retry delays after worker failure (consecutive). */
   retryBackoffMs?: number[];
+  /** Slow cooldown between recovery attempts after the fast retry budget is spent. */
+  retryBudgetCooldownMs?: number;
   /** Clock for tests (defaults to Date.now). */
   now?: () => number;
   /** Audit sink for lifecycle events (metadata only). */
@@ -121,6 +123,10 @@ const DEFAULT_MAX_EVENT_BUFFER = 2000;
 const DEFAULT_BOOT_TIMEOUT_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 50_000; // > 3 idle cycles (15 s each)
 const DEFAULT_RETRY_BACKOFF = [1_000, 2_000, 4_000, 8_000, 16_000];
+// After the fast retries fail, keep trying at a slow steady rate instead of
+// giving up permanently — visibility recovers on its own when the worker can
+// boot again.
+const DEFAULT_RETRY_BUDGET_COOLDOWN_MS = 5 * 60_000;
 const MAX_LINE_LENGTH = 4_096;
 const MAX_LINES_PER_CHUNK = 64;
 
@@ -216,7 +222,7 @@ class PowerShellTransport implements MonitorTransport {
 // ------------------------------------------------------------- the monitor
 
 export class ProcessMonitor {
-  private options: Required<Pick<ProcessMonitorOptions, 'maxInventory' | 'maxEventBuffer' | 'bootTimeoutMs' | 'heartbeatTimeoutMs' | 'retryBackoffMs'>> & ProcessMonitorOptions;
+  private options: Required<Pick<ProcessMonitorOptions, 'maxInventory' | 'maxEventBuffer' | 'bootTimeoutMs' | 'heartbeatTimeoutMs' | 'retryBackoffMs' | 'retryBudgetCooldownMs'>> & ProcessMonitorOptions;
   private transport: MonitorTransport | null = null;
   private health: MonitorHealth = 'STOPPED';
   private healthReason: string | undefined;
@@ -252,6 +258,7 @@ export class ProcessMonitor {
       bootTimeoutMs: options.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS,
       heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS,
       retryBackoffMs: options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF,
+      retryBudgetCooldownMs: options.retryBudgetCooldownMs ?? DEFAULT_RETRY_BUDGET_COOLDOWN_MS,
       transportFactory: options.transportFactory,
       snapshotFn: options.snapshotFn,
       audit: options.audit,
@@ -373,6 +380,20 @@ export class ProcessMonitor {
 
   async start(): Promise<MonitorHealth> {
     if (this.health === 'ACTIVE' || this.health === 'STARTING') return this.health;
+    // A manual start supersedes any pending recovery timer or old worker from
+    // a previous run, so two workers can never be armed at the same time.
+    this.intentionalStop = true;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.watchdog) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
+    this.lifecycle += 1;
+    this.transport?.kill();
+    this.transport = null;
     this.intentionalStop = false;
     this.consecutiveFailures = 0;
     this.health = 'STARTING';
@@ -383,7 +404,10 @@ export class ProcessMonitor {
 
   /** Clean shutdown: kill worker, clear timers, mark STOPPED. */
   stop(): void {
+    const alreadyStopped =
+      this.health === 'STOPPED' && this.intentionalStop && this.transport === null && this.retryTimer === null;
     this.intentionalStop = true;
+    this.lifecycle += 1;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -396,15 +420,20 @@ export class ProcessMonitor {
     this.transport = null;
     this.health = 'STOPPED';
     this.healthReason = undefined;
-    this.emitAudit('process_monitor_stopped', {});
+    if (!alreadyStopped) this.emitAudit('process_monitor_stopped', {});
   }
 
   // ------------------------------------------------------------ arming
 
   private async arm(initial: boolean): Promise<void> {
+    if (this.intentionalStop) return;
     if (!this.options.transportFactory && process.platform !== 'win32') {
       this.setHealth('FAILED', 'process monitor requires Windows (win32)');
       return;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
     this.lifecycle += 1;
     const myLifecycle = this.lifecycle;
@@ -415,7 +444,13 @@ export class ProcessMonitor {
     const ready = new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), this.options.bootTimeoutMs);
       let booted = false;
-      transport = factory();
+      try {
+        transport = factory();
+      } catch {
+        clearTimeout(timer);
+        resolve(false);
+        return;
+      }
       transport.onLine((line) => {
         if (!booted) {
           if (line.startsWith('KPM_READY')) {
@@ -441,9 +476,9 @@ export class ProcessMonitor {
       });
     });
 
-    if (!(await ready) || this.intentionalStop) {
+    if (!(await ready) || this.intentionalStop || this.lifecycle !== myLifecycle) {
       transport?.kill();
-      if (this.intentionalStop) return;
+      if (this.intentionalStop || this.lifecycle !== myLifecycle) return;
       this.scheduleRearm('worker boot failed');
       return;
     }
@@ -489,9 +524,26 @@ export class ProcessMonitor {
 
   private scheduleRearm(reason: string): void {
     if (this.intentionalStop) return;
+    // At most one recovery attempt may be pending — duplicate timers would
+    // arm two workers at the same time.
+    if (this.retryTimer) return;
     const attempt = this.consecutiveFailures;
     if (attempt >= this.options.retryBackoffMs.length) {
-      this.setHealth('FAILED', `${reason}; retry budget exhausted (${attempt} attempts)`);
+      // Fast retries are exhausted. Report FAILED honestly, but keep a slow
+      // recovery loop alive so this feature never stops permanently until a
+      // full server restart. stop() cancels the timer.
+      const cooldownMs = this.options.retryBudgetCooldownMs;
+      this.setHealth(
+        'FAILED',
+        `${reason}; retry budget exhausted (${attempt} attempts); next recovery attempt in ${Math.max(1, Math.round(cooldownMs / 1000))}s`
+      );
+      this.workerRestarts += 1;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.intentionalStop) void this.arm(false);
+      }, cooldownMs);
+      this.retryTimer.unref?.();
       return;
     }
     this.consecutiveFailures += 1;
@@ -507,11 +559,13 @@ export class ProcessMonitor {
 
   private handleWorkerExit(myLifecycle: number): void {
     if (this.lifecycle !== myLifecycle || this.intentionalStop) return;
+    this.lifecycle += 1; // invalidate any remaining callbacks from this worker
     this.subscriptions = { creation: false, deletion: false };
     if (this.watchdog) {
       clearInterval(this.watchdog);
       this.watchdog = null;
     }
+    this.transport = null;
     this.scheduleRearm('worker exited unexpectedly');
   }
 
@@ -523,7 +577,13 @@ export class ProcessMonitor {
       const lastActivity = Math.max(this.lastHeartbeatAt ?? 0, this.lastEventAt ?? 0);
       const stale = Date.now() - lastActivity > this.options.heartbeatTimeoutMs;
       if (stale) {
-        this.transport?.kill();
+        // Invalidate this worker BEFORE killing it: kill() fires the close
+        // callback, and the lifecycle bump makes handleWorkerExit ignore it
+        // so the recovery timer is scheduled exactly once.
+        this.lifecycle += 1;
+        const dead = this.transport;
+        this.transport = null;
+        dead?.kill();
         this.scheduleRearm('heartbeat stale');
       }
     }

@@ -82,7 +82,15 @@ export class SafetyGate {
       return evaluation;
     };
 
-    // 1. Permission coverage — FAIL CLOSED (spec §19): an unknown permission
+    // 1. Emergency stop — new side-effecting actions are blocked; read-only
+    // local work continues so the operator keeps visibility (spec §9). This
+    // check runs before permission coverage so a stop-blocked action reports
+    // the emergency stop as its actual reason.
+    if (this.options.emergencyStop?.isActive() && risk.klass !== 'safe') {
+      return finish('deny', `emergency stop active${this.options.emergencyStop.status().reason ? `: ${this.options.emergencyStop.status().reason}` : ''}`, permissions[0] ?? 'emergency');
+    }
+
+    // 2. Permission coverage — FAIL CLOSED (spec §19): an unknown permission
     // id is a defect, never an implicit allow.
     const base = this.options.permissions;
     const unknown = permissions.filter((p) => !this.isKnownPermission(p));
@@ -102,12 +110,6 @@ export class SafetyGate {
       if (!satisfiedByScope) {
         return finish('deny', `missing permission(s): ${missing.join(', ')}`, missing[0]);
       }
-    }
-
-    // 2. Emergency stop — new side-effecting actions are blocked; read-only
-    // local work continues so the operator keeps visibility (spec §9).
-    if (this.options.emergencyStop?.isActive() && risk.klass !== 'safe') {
-      return finish('deny', `emergency stop active${this.options.emergencyStop.status().reason ? `: ${this.options.emergencyStop.status().reason}` : ''}`, permissions[0] ?? 'emergency');
     }
 
     // 3. High-risk policy (optional confirmation mode, spec §3).

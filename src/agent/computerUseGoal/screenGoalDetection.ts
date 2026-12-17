@@ -6,11 +6,12 @@
  * goal runner (observe → decide → act → settle → verify) instead of by a
  * one-shot tool call.
  *
- * It is deliberately conservative. A request is a screen task only when it
- * names an application AND an action to perform in it ("open Calculator and do
- * 1+1"), or an action to perform in a named application ("search for cats in
- * chrome"). A bare "open notepad" is NOT a screen task: the existing
- * application launcher is the better, exec-gated path for that.
+ * It is deliberately conservative. A request is a COMPOUND screen task only
+ * when it names an application AND an action to perform in it ("open Calculator
+ * and do 1+1"), or an action to perform in a named application ("search for
+ * cats in chrome"). A bare "open notepad" does not match here; the broader
+ * planner can still send it through the dedicated open-app recipe so the
+ * foreground window is verified.
  *
  * This module is pure (no I/O, no model) so the planner can use it.
  * ---------------------------------------------------------------------------
@@ -39,7 +40,7 @@ const SCREEN_VERBS: ReadonlySet<string> = new Set([
   'check', 'show', 'set', 'change', 'switch', 'select', 'fill', 'clear',
   'add', 'subtract', 'multiply', 'divide', 'put', 'save', 'apply', 'copy', 'paste',
   'mute', 'unmute', 'volume', 'zoom', 'scroll', 'drag', 'refresh', 'reload', 'play',
-  'maximize', 'minimize', 'snapshot', 'compare',
+  'maximize', 'minimize', 'snapshot', 'compare', 'send', 'message', 'attach', 'upload', 'share',
 ]);
 
 /**
@@ -52,7 +53,7 @@ const IN_APP_VERBS: ReadonlySet<string> = new Set([
   'check', 'show', 'set', 'change', 'switch', 'select', 'fill', 'clear',
   'add', 'subtract', 'multiply', 'divide', 'put', 'apply', 'copy', 'paste',
   'mute', 'unmute', 'volume', 'zoom', 'scroll', 'drag', 'refresh', 'reload', 'play',
-  'maximize', 'minimize', 'snapshot', 'compare',
+  'maximize', 'minimize', 'snapshot', 'compare', 'send', 'message', 'attach', 'upload', 'share',
 ]);
 
 /** Words that mean the "app" is really a file, a folder or a system location. */

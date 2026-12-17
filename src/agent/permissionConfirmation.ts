@@ -185,10 +185,22 @@ export class PermissionConfirmationManager {
       void fetch('/api/permissions/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ grant: mirrorable }),
-      }).catch(() => {
-        /* server unreachable — enforcement fails honestly downstream */
-      });
+        // Operator approval is an EXPLICIT grant: it may lift a revocation.
+        body: JSON.stringify({ grant: mirrorable, explicit: true }),
+      })
+        .then(async (res) => {
+          if (!res || typeof res.json !== 'function') return;
+          const body = await res.json().catch(() => null);
+          const withheld: string[] = Array.isArray(body?.stillRevoked) ? body.stillRevoked.map(String) : [];
+          for (const p of withheld) {
+            if ((confirmation.permissions as string[]).includes(p)) {
+              this.permissions.revoke(p as ToolPermission);
+            }
+          }
+        })
+        .catch(() => {
+          /* server unreachable — enforcement fails honestly downstream */
+        });
     }
 
     this.pendingRequests.delete(id);

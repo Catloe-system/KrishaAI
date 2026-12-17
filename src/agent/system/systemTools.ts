@@ -299,13 +299,20 @@ export function createSystemTools(fs: FilesystemService, apps: ApplicationServic
       reliability: 0.8,
       capabilities: ['application.launch'],
       permissions: APP_PERM,
-      inputSchema: { optional: ['name'], types: { name: 'string' } },
+      inputSchema: { optional: ['name', 'app'], types: { name: 'string' } },
       verification: { strategy: 'state_check', description: 'Verified via the process table after dispatch; uncertain if the process has not appeared yet.' },
       timeoutMs: 30_000,
       retryPolicy: { maxAttempts: 1 },
       async execute(input): Promise<ToolResult> {
         try {
-          return toResult(await apps.launch(String(input.name ?? '')));
+          const rawApp = input.app;
+          const appName =
+            typeof input.name === 'string' && input.name.trim()
+              ? input.name
+              : typeof rawApp === 'object' && rawApp !== null
+                ? String((rawApp as { name?: unknown; executableName?: unknown; id?: unknown }).name ?? (rawApp as { id?: unknown }).id ?? '')
+                : String(rawApp ?? '');
+          return toResult(await apps.launch(appName));
         } catch (err) {
           return mapControlError(err);
         }

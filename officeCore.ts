@@ -213,16 +213,41 @@ export async function createSpreadsheet(input: {
 
   await wb.xlsx.writeFile(full);
 
-  // Honest verification: re-open the file and check the evidence.
+  // Honest verification: re-open the file and check the evidence — sheet
+  // count, sheet names, and every written cell (values and formula storage).
   const checkWb = new ExcelJS.Workbook();
   await checkWb.xlsx.readFile(full);
-  const verified = checkWb.worksheets.length === sheets.length;
+  let mismatch = '';
+  if (checkWb.worksheets.length !== sheets.length) {
+    mismatch = `sheet count ${checkWb.worksheets.length} != ${sheets.length}`;
+  } else {
+    for (let s = 0; s < sheets.length && !mismatch; s++) {
+      const expectedName = cleanSheetName(sheets[s].name, s);
+      const ws = checkWb.getWorksheet(expectedName);
+      if (!ws) {
+        mismatch = `sheet "${expectedName}" missing`;
+        break;
+      }
+      const rows = Array.isArray(sheets[s].rows) ? sheets[s].rows : [];
+      for (let r = 0; r < rows.length && !mismatch; r++) {
+        const row = Array.isArray(rows[r]) ? rows[r] : [];
+        for (let c = 0; c < row.length && !mismatch; c++) {
+          const expected = cleanCell(row[c], `verify row ${r + 1} col ${c + 1}`);
+          const actual = ws.getCell(r + 1, c + 1).value;
+          if (!storedValueMatches(expected, actual)) {
+            mismatch = `sheet "${expectedName}" cell ${indexToColLetters(c)}${r + 1} mismatch`;
+          }
+        }
+      }
+    }
+  }
+  const verified = mismatch === '';
   const bytes = statSize(full);
   const summary =
     `Created spreadsheet "${path.basename(full)}" with ${sheetMeta.length} sheet(s): ` +
     sheetMeta.map((m) => `${m.name} (${m.rows}×${m.cols})`).join(', ') +
-    `. ${verified ? `Re-opened and verified ✓ (${bytes} bytes, local file — nothing was uploaded).` : 'Re-open check could not confirm the sheet count — reported honestly.'}`;
-  return { path: full, kind: 'xlsx', bytes, verified, verificationNote: verified ? 'Re-opened: sheet count matches' : 'Re-open mismatch', summary, sheets: sheetMeta };
+    `. ${verified ? `Re-opened and verified ✓ (${bytes} bytes, local file — nothing was uploaded).` : `Re-open check failed (${mismatch}) — reported honestly.`}`;
+  return { path: full, kind: 'xlsx', bytes, verified, verificationNote: verified ? 'Re-opened: sheet names and cell values match' : `Re-open mismatch: ${mismatch}`, summary, sheets: sheetMeta };
 }
 
 /** Convert an ExcelJS cell value to a plain JSON primitive (bounded). */
@@ -230,6 +255,13 @@ function cellToPrimitive(v: unknown): OfficeCell {
   if (v === null || v === undefined) return null;
   if (typeof v === 'object') {
     const o = v as Record<string, unknown>;
+    // Formula cells: ExcelJS stores { formula, result? }. There is no
+    // calculation engine, so without a cached result report the formula
+    // itself instead of "[object Object]".
+    if (typeof o.formula === 'string' || typeof o.sharedFormula === 'string') {
+      if (o.result !== undefined && o.result !== null) return cellToPrimitive(o.result);
+      return `=${String(o.formula ?? o.sharedFormula)}`.slice(0, OFFICE_LIMITS.MAX_CELL_CHARS);
+    }
     if ('result' in o) return cellToPrimitive(o.result); // formula result
     if ('text' in o) return String(o.text ?? '').slice(0, OFFICE_LIMITS.MAX_CELL_CHARS);
     if ('richText' in o && Array.isArray(o.richText)) {
@@ -387,25 +419,79 @@ export async function editSpreadsheet(input: { path: string; ops: SpreadsheetEdi
 
   await wb.xlsx.writeFile(full);
 
-  // Honest verification: reload and check the last op's evidence landed.
+  // Honest verification: reload and check the last op's evidence landed —
+  // including the actual cell values for set_cells and append_rows.
   const checkWb = new ExcelJS.Workbook();
   await checkWb.xlsx.readFile(full);
   let verified = true;
+  let mismatch = '';
   const lastOp = ops[ops.length - 1];
+  const sheetFor = (op: SpreadsheetEditOp) => {
+    const wsName = typeof op.sheet === 'string' && op.sheet.trim() ? op.sheet.trim() : checkWb.worksheets[0]?.name;
+    return checkWb.worksheets.find((w) => w.name.toLowerCase() === String(wsName).toLowerCase());
+  };
   if (lastOp.type === 'add_sheet') {
     const name = cleanSheetName(String(lastOp.name ?? ''), 0);
     verified = checkWb.worksheets.some((w) => w.name.toLowerCase() === name.toLowerCase());
+    if (!verified) mismatch = `sheet "${name}" missing after add_sheet`;
   } else if (lastOp.type === 'append_rows' && Array.isArray(lastOp.rows)) {
-    const wsName = typeof lastOp.sheet === 'string' && lastOp.sheet.trim() ? lastOp.sheet.trim() : checkWb.worksheets[0]?.name;
-    const ws = checkWb.worksheets.find((w) => w.name.toLowerCase() === wsName.toLowerCase());
-    verified = Boolean(ws && ws.rowCount >= lastOp.rows.length);
+    const ws = sheetFor(lastOp);
+    if (!ws) {
+      verified = false;
+      mismatch = 'target sheet missing after append_rows';
+    } else {
+      const lastRow = lastOp.rows[lastOp.rows.length - 1];
+      const rowIndex = ws.rowCount;
+      const expectedRow = Array.isArray(lastRow) ? lastRow : [];
+      for (let c = 0; c < expectedRow.length; c++) {
+        const expected = cleanCell(expectedRow[c], `verify append row col ${c + 1}`);
+        if (!storedValueMatches(expected, ws.getCell(rowIndex, c + 1).value)) {
+          verified = false;
+          mismatch = `appended row cell ${indexToColLetters(c)}${rowIndex} mismatch`;
+          break;
+        }
+      }
+    }
+  } else if (lastOp.type === 'set_cells') {
+    const ws = sheetFor(lastOp);
+    if (!ws) {
+      verified = false;
+      mismatch = 'target sheet missing after set_cells';
+    } else {
+      const expectedCells: Array<{ ref: string; value: OfficeCell }> = [];
+      if (Array.isArray(lastOp.cells) && lastOp.cells.length > 0) {
+        for (const c of lastOp.cells) expectedCells.push({ ref: String(c.cell ?? ''), value: cleanCell(c.value, `verify ${c.cell}`) });
+      } else if (Array.isArray(lastOp.rows) && lastOp.rows.length > 0) {
+        const anchor = String(lastOp.anchor ?? 'A1').toUpperCase();
+        const m = /^([A-Z]{1,3})(\d{1,7})$/.exec(anchor);
+        if (m) {
+          const colStart = colLettersToIndex(m[1]);
+          const rowStart = parseInt(m[2], 10);
+          lastOp.rows.forEach((row, ri) => {
+            (row as unknown[]).forEach((v, ci) => {
+              if (v === null || v === undefined) return;
+              const ref = `${indexToColLetters(colStart + ci)}${rowStart + ri}`;
+              expectedCells.push({ ref, value: cleanCell(v, `verify ${ref}`) });
+            });
+          });
+        }
+      }
+      for (const { ref, value } of expectedCells) {
+        if (!/^[A-Z]{1,3}\d{1,7}$/.test(ref)) continue;
+        if (!storedValueMatches(value, ws.getCell(ref).value)) {
+          verified = false;
+          mismatch = `cell ${ref} mismatch after set_cells`;
+          break;
+        }
+      }
+    }
   }
   const bytes = statSize(full);
   const summary =
     `Edited "${path.basename(full)}" (${ops.length} operation${ops.length > 1 ? 's' : ''}): ` +
     ops.map((o) => o.type).join(', ') +
-    `. ${verified ? `Re-opened and verified ✓ (${bytes} bytes).` : 'Re-open check could not fully confirm the edit — reported honestly.'}`;
-  return { path: full, kind: 'xlsx', bytes, verified, verificationNote: verified ? 'Re-opened: edit evidence present' : 'Re-open mismatch', summary };
+    `. ${verified ? `Re-opened and verified ✓ (${bytes} bytes).` : `Re-open check could not confirm the edit (${mismatch}) — reported honestly.`}`;
+  return { path: full, kind: 'xlsx', bytes, verified, verificationNote: verified ? 'Re-opened: edit values present' : `Re-open mismatch: ${mismatch}`, summary };
 }
 
 // --------------------------------------------------------------- presentation
@@ -461,8 +547,8 @@ export async function createPresentation(input: { path: string; title?: string; 
 
   await pptx.writeFile({ fileName: full });
 
-  // Honest verification: file exists, is a plausible size, and carries the
-  // ZIP container magic (a .pptx is a zip — this catches truncated writes).
+  // Honest verification: re-open the written container and check the real
+  // evidence — ZIP format, exact slide count, and each slide's title/bullets.
   const bytes = statSize(full);
   const header = Buffer.alloc(2);
   let magicOk = false;
@@ -474,15 +560,95 @@ export async function createPresentation(input: { path: string; title?: string; 
   } catch {
     magicOk = false;
   }
-  const verified = bytes > 1_000 && magicOk;
+  let reopenOk = false;
+  let slideFiles = 0;
+  let mismatch = '';
+  if (bytes > 1_000 && magicOk) {
+    try {
+      const JSZip = await loadJSZip();
+      const zip = await JSZip.loadAsync(fs.readFileSync(full));
+      const slidePaths = Object.keys(zip.files)
+        .filter((p) => /^ppt\/slides\/slide\d+\.xml$/.test(p))
+        .sort((a, b) => Number(a.match(/slide(\d+)\.xml/)![1]) - Number(b.match(/slide(\d+)\.xml/)![1]));
+      slideFiles = slidePaths.length;
+      if (slideFiles !== slideCount) {
+        mismatch = `slide count ${slideFiles} != ${slideCount}`;
+      } else {
+        for (let i = 0; i < slideCount && !mismatch; i++) {
+          const xml = await zip.files[slidePaths[i]].async('string');
+          const texts = extractPptxSlideText(xml);
+          const requested = slides[i];
+          const title = String(requested.title ?? `Slide ${i + 1}`).trim().slice(0, OFFICE_LIMITS.MAX_TITLE_CHARS);
+          if (!texts.includes(title)) {
+            mismatch = `slide ${i + 1} title missing`;
+            break;
+          }
+          const bullets = (Array.isArray(requested.bullets) ? requested.bullets : [])
+            .map((b) => String(b ?? '').trim())
+            .filter(Boolean)
+            .slice(0, OFFICE_LIMITS.MAX_BULLETS_PER_SLIDE);
+          for (const bullet of bullets) {
+            if (!texts.includes(bullet)) {
+              mismatch = `slide ${i + 1} bullet missing`;
+              break;
+            }
+          }
+        }
+      }
+      reopenOk = mismatch === '';
+    } catch (err: any) {
+      mismatch = `could not re-open the file (${String(err?.message || err).slice(0, 80)})`;
+    }
+  } else {
+    mismatch = magicOk ? 'file too small' : 'invalid zip container';
+  }
+  const verified = reopenOk;
   const summary =
     `Created presentation "${path.basename(full)}" with ${slideCount} slide(s) ` +
     `(title slide style, text bullets, speaker notes where given). ` +
-    `${verified ? `Verified ✓ (${bytes} bytes, valid zip container, local file).` : 'Verification could not confirm the file — reported honestly.'}`;
-  return { path: full, kind: 'pptx', bytes, verified, verificationNote: verified ? 'Size + zip magic check passed' : 'Post-write check failed', summary, slides: slideCount };
+    `${verified ? `Re-opened and verified ✓ (${bytes} bytes, ${slideFiles} slide(s), titles/bullets present, local file).` : `Verification could not confirm the file (${mismatch}) — reported honestly.`}`;
+  return { path: full, kind: 'pptx', bytes, verified, verificationNote: verified ? `Re-opened: ${slideFiles} slides with requested text present` : `Re-open mismatch: ${mismatch}`, summary, slides: slideCount };
 }
 
 // ------------------------------------------------------------------- helpers
+
+/** ExcelJS stores formulas as `{ formula, result? }`; compare against the requested cell. */
+function storedValueMatches(expected: OfficeCell, actual: unknown): boolean {
+  if (typeof expected === 'string' && expected.startsWith('=')) {
+    return Boolean(actual && typeof actual === 'object' && (actual as { formula?: unknown }).formula === expected.slice(1));
+  }
+  if (expected === null) return actual === null || actual === undefined;
+  if (typeof actual === 'object' && actual !== null) {
+    const o = actual as { result?: unknown; text?: unknown };
+    if ('result' in o) return o.result === expected;
+    if ('text' in o) return o.text === expected;
+    return false;
+  }
+  return actual === expected;
+}
+
+/** Text written by pptxgenjs lives in DrawingML <a:t> nodes. */
+function extractPptxSlideText(xml: string): string {
+  const out: string[] = [];
+  const re = /<a:t>([\s\S]*?)<\/a:t>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml))) {
+    out.push(
+      m[1]
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&')
+    );
+  }
+  return out.join('\n');
+}
+
+async function loadJSZip(): Promise<typeof import('jszip')> {
+  const mod = await import('jszip');
+  return ((mod as unknown as { default?: typeof import('jszip') }).default ?? mod) as typeof import('jszip');
+}
 
 function colLettersToIndex(letters: string): number {
   let n = 0;

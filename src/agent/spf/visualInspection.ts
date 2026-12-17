@@ -573,17 +573,19 @@ export async function inspectImageForTransmission(
   }
 
   const worker = options.worker ?? getSharedWorker();
-  const deadline = Date.now() + deadlineMs;
-  const remaining = () => Math.max(1, deadline - Date.now());
 
   // 1. Worker ready (boot excluded from the pipeline deadline; boot has its
   //    own bounded timeout so a cold first call stays bounded too).
+  //    Defect repair: the pipeline deadline starts AFTER the worker is ready.
+  //    Starting it before boot made every cold first server request fail as
+  //    inspection_deadline_exceeded (the shared worker boots lazily).
   try {
     await worker.ensureReady(Math.min(15000, Math.max(opTimeoutMs * 2, 10000)));
   } catch {
     return block('ocr_initialization_failure');
   }
-  if (Date.now() > deadline) return block('inspection_deadline_exceeded', { timedOut: true });
+  const deadline = Date.now() + deadlineMs;
+  const remaining = () => Math.max(1, deadline - Date.now());
 
   // 2. First OCR pass over the ACTUAL pixels.
   let first: OcrInspectResult;

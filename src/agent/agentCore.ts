@@ -602,14 +602,18 @@ export class AgentCore {
       // Capture the computer.achieve goal-runner result so a verified run
       // lands in the episode log as verified=true (never screen text).
       if (
-        step.toolName === 'computer.achieve' &&
+        (step.toolName === 'computer.achieve' || step.toolName === 'whatsapp.send_file') &&
         (finishedStep.status === 'completed' || finishedStep.status === 'uncertain') &&
         finishedStep.result
       ) {
         const out = (finishedStep.result.output ?? {}) as Record<string, unknown>;
         const input = (step.input ?? {}) as Record<string, unknown>;
         lastAchieve = {
-          goal: typeof input.goal === 'string' ? input.goal : '',
+          goal: typeof input.goal === 'string'
+            ? input.goal
+            : step.toolName === 'whatsapp.send_file'
+              ? `Send the created file to the WhatsApp chat ${String(input.recipient ?? '')}`
+              : '',
           verified: out.verified === true,
           verification:
             out.verification && typeof out.verification === 'object'
@@ -1128,6 +1132,13 @@ export class AgentCore {
   }
 
   private verifyStep(step: PlanStep, tool: AgentTool, result: ToolResult): boolean {
+    // A tool may return success for a dispatched action while including its
+    // own post-check evidence. Never let a declared verification failure pass
+    // the core's generic tool-success fallback. Explicitly uncertain results
+    // stay resumable/uncertain instead of being turned into definite failure.
+    const evidence = result.output as { verified?: unknown; uncertain?: unknown } | undefined;
+    if (result.success && evidence?.verified === false && evidence.uncertain !== true) return false;
+
     const verification: Verification =
       step.verification ??
       (tool.verification?.strategy === 'output_contains' && tool.verification.expectedOutput

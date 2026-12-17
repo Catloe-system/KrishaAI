@@ -136,7 +136,13 @@ export class ScreenPrivacyFirewall {
   inspectJsonPayload(payload: unknown, ctx: SpfContext): JsonVerdict {
     try {
       const verdicts: Array<{ path: string; verdict: SpfVerdict }> = [];
-      const sanitized = this.walkJson(payload, '$', ctx, verdicts, 0, { count: 0 });
+      const budget: { count: number; blockedReason: string | null } = { count: 0, blockedReason: null };
+      const sanitized = this.walkJson(payload, '$', ctx, verdicts, 0, budget);
+      // Fail closed when any part of the payload could not be fully scanned:
+      // depth, string-count or oversized-string limits are never an allow.
+      if (budget.blockedReason) {
+        return { verdict: this.finish(this.blockVerdict(budget.blockedReason, ctx), ctx) };
+      }
       const combined = combineVerdicts(verdicts.map((v) => v.verdict));
       const finalVerdict = this.finish(combined, ctx);
       if (finalVerdict.decision === 'block') return { verdict: finalVerdict };
@@ -152,13 +158,22 @@ export class ScreenPrivacyFirewall {
     ctx: SpfContext,
     verdicts: Array<{ path: string; verdict: SpfVerdict }>,
     depth: number,
-    budget: { count: number }
+    budget: { count: number; blockedReason: string | null }
   ): unknown {
-    if (depth > MAX_JSON_DEPTH || budget.count > MAX_JSON_STRINGS) return value;
+    if (depth > MAX_JSON_DEPTH) {
+      budget.blockedReason ||= 'json_depth_limit_exceeded';
+      return value;
+    }
     if (typeof value === 'string') {
+      if (budget.count >= MAX_JSON_STRINGS) {
+        budget.blockedReason ||= 'json_string_budget_exceeded';
+        return value;
+      }
       budget.count++;
-      // Likely image/base64 bulk data is gated by its own explicit path.
-      if (value.length > LARGE_STRING_SKIP) return value;
+      if (value.length > LARGE_STRING_SKIP) {
+        budget.blockedReason ||= 'json_string_too_large_to_scan';
+        return value;
+      }
       const verdict = this.inspectTextInternal(value, ctx, `${ctx.destination}#${path}`);
       verdicts.push({ path, verdict });
       if (verdict.decision === 'redact' && verdict.redactedText !== undefined) return verdict.redactedText;

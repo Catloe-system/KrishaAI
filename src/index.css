@@ -60,3 +60,20 @@
   animation: fluid-glow 2.5s ease-in-out infinite;
 }
 
+/* Opt-in contextual visual cursor referencing the existing repo asset.
+   Does not override the owner's system cursor globally. */
+.krisha-cursor {
+  cursor: url('/cursors/krisha-neon.cur'), auto;
+}
+
+/* Respect OS reduced-motion preference across CSS animations and transitions. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-fluid-glow {
+    animation: none;
+    opacity: 0.7;
+  }
+  .smooth-scroll {
+    scroll-behavior: auto;
+  }
+}
+

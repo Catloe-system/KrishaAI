@@ -1190,6 +1190,13 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
     const IDLE_SHOULDER = new THREE.Euler(0, 0, 0);
     const fingerRest = FINGER_REST();
 
+    // Check OS reduced-motion preference dynamically inside the loop so toggling
+    // accessibility settings takes effect immediately without leaking listeners.
+    const reducedMotionMq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+
     const animate = (timestamp?: number) => {
       rafRef.current = requestAnimationFrame(animate);
       // Clamp delta so a throttled/background tab waking up cannot advance an
@@ -1373,9 +1380,10 @@ export const KrixAvatar: React.FC<KrixAvatarProps> = ({
       activeEmoteIdRef.current = activeEmote?.id ?? null;
 
       // ── STEP 2: Idle breathing & micro-posture (nearly motionless) ─────────
-      // Single slow breath (~0.24 Hz) and a barely visible posture drift.
-      const breath = Math.sin(time * 1.5) * 0.012;
-      const postureSway = Math.sin(time * 0.17) * 0.005;
+      // Respect OS reduced-motion preference by dampening idle sway to zero.
+      const reduceMotion = reducedMotionMq?.matches === true;
+      const breath = reduceMotion ? 0 : Math.sin(time * 1.5) * 0.012;
+      const postureSway = reduceMotion ? 0 : Math.sin(time * 0.17) * 0.005;
 
       if (hum) {
         const chest = hum.getNormalizedBoneNode(VRMHumanBoneName.Chest);

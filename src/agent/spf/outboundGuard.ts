@@ -23,8 +23,10 @@ import type { ScreenPrivacyFirewall } from './firewall';
 import type { SpfContext } from './spfTypes';
 
 // The CJS module objects (mutable) — ESM namespace objects are frozen and
-// cannot be patched. createRequire works under tsx and the esbuild CJS bundle.
-const require_ = createRequire(import.meta.url);
+// cannot be patched. In esbuild's CJS bundle `import.meta.url` is undefined,
+// so prefer global `require` when present and fall back to createRequire in ESM.
+const require_ =
+  typeof require === 'function' ? require : createRequire(import.meta.url);
 type HttpModule = typeof import('node:http');
 type HttpsModule = typeof import('node:https');
 const nodeHttp = require_('node:http') as HttpModule;

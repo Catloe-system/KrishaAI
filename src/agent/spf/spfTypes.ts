@@ -82,6 +82,7 @@ export type SpfTransport =
   | 'chat-history'
   | 'http-body'
   | 'http-url'
+  | 'websocket'
   | 'tool-output'
   | 'digest'
   | 'speech'

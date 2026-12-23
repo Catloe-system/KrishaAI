@@ -71,6 +71,17 @@ import {
 import type { KrishaIdentity } from "./src/agent/identity/index";
 // Step 1 Background Runtime — graceful termination (Ctrl+C / service stop).
 import { installGracefulShutdown } from "./src/server/runtimeShutdown";
+import { localOnlyGuard } from "./src/server/localOnlyGuard";
+import {
+  resolveRuntimeConfig,
+  sampleHostResources,
+  redactRuntimeConfigSummary,
+} from "./src/server/runtimeConfig";
+import {
+  probeVoiceBridge,
+  convertAudioWithBridge,
+} from "./src/server/voiceBridgeClient";
+import { buildConnectorStatusSnapshot } from "./src/agent/connectors/connectorRegistry";
 // Learned context arrives from the client and is therefore UNTRUSTED: it is
 // validated, stripped of marker/override text and re-rendered with
 // server-generated markers before it can reach a system instruction.
@@ -541,6 +552,12 @@ const PORT = Number(process.env.KRISHA_PORT) || 3000;
 // KRISHA_BIND override and is a separately designed feature (decision D6).
 const BIND = process.env.KRISHA_BIND || "127.0.0.1";
 
+// Loopback DNS-rebinding & cross-site CSRF defence (blocks evil Host / Origin /
+// cross-site Sec-Fetch-Site before body parsing or route handling).
+if (BIND === "127.0.0.1" || BIND === "localhost" || BIND === "::1") {
+  app.use(localOnlyGuard(PORT));
+}
+
 // Durable episode log (append-only JSONL). .krisha/ is gitignored so the log
 // survives reloads and is never committed. Written server-side only.
 const EPISODE_LOG_PATH = path.resolve(process.cwd(), ".krisha", "episodes.jsonl");
@@ -719,6 +736,12 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   // authoritative (the orchestrator refuses fail-closed and Phase D refuses
   // internally). Operator authorization is the Phase D credential.
   "/api/incidents/contain": { permission: "application.launch", stopBlock: false, rate: { group: "incident-contain", limit: 10, windowMs: 60_000 } },
+  // Read-only runtime/config/connector/voice-bridge status endpoints.
+  // Never block during safety stop (read-only metadata, zero secrets).
+  "/api/runtime/config": { stopBlock: false, rate: { group: "runtime-status", limit: 60, windowMs: 60_000 } },
+  "/api/runtime/resources": { stopBlock: false, rate: { group: "runtime-status", limit: 60, windowMs: 60_000 } },
+  "/api/connectors/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
+  "/api/voice/bridge/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
 };
 
 app.use((req, res, next) => {
@@ -752,6 +775,7 @@ function getGenAI(): GoogleGenAI {
 // loss, distinguish a restarted server process, and measure uptime).
 const SERVER_STARTED_AT = Date.now();
 app.get("/api/health", (req, res) => {
+  const runtimeCfg = resolveRuntimeConfig();
   res.json({
     status: "ok",
     perf: getPerformanceTelemetry().snapshot(),
@@ -760,8 +784,80 @@ app.get("/api/health", (req, res) => {
       startedAt: SERVER_STARTED_AT,
       uptimeMs: Date.now() - SERVER_STARTED_AT,
       serverTime: Date.now(),
+      resourceProfile: runtimeCfg.resourceProfile,
+      autonomyMode: runtimeCfg.autonomyMode,
+      ownerTimezone: runtimeCfg.ownerTimezone,
+      additionalSpendingLimitInr: runtimeCfg.additionalSpendingLimitInr,
     },
   });
+});
+
+// Read-only validated central configuration (secret-free).
+app.get("/api/runtime/config", (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: "loopback only" });
+  const cfg = resolveRuntimeConfig();
+  return res.json({ ok: true, config: redactRuntimeConfigSummary(cfg) });
+});
+
+// Read-only live host hardware & resource budget snapshot.
+app.get("/api/runtime/resources", (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: "loopback only" });
+  const cfg = resolveRuntimeConfig();
+  return res.json({
+    ok: true,
+    resources: sampleHostResources(cfg),
+    budget: {
+      additionalSpendingLimitInr: cfg.additionalSpendingLimitInr,
+      voiceProvider: cfg.voiceProvider,
+      voiceProviderDegraded: cfg.voiceProviderDegraded,
+    },
+  });
+});
+
+// Read-only probe of the optional standalone sibling Krix-Voice-Bridge service.
+app.get("/api/voice/bridge/status", async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: "loopback only" });
+  const cfg = resolveRuntimeConfig();
+  if (!cfg.localVoiceBridge.enabled) {
+    return res.json({
+      ok: true,
+      enabled: false,
+      reachable: false,
+      baseUrl: cfg.localVoiceBridge.baseUrl,
+      loopbackValid: cfg.localVoiceBridge.loopbackValid,
+      reason: cfg.localVoiceBridge.validationError ?? "disabled_by_config",
+    });
+  }
+  const health = await probeVoiceBridge(cfg.localVoiceBridge.baseUrl, { timeoutMs: 1500 });
+  return res.json({
+    ok: true,
+    enabled: true,
+    ...health,
+  });
+});
+
+// Read-only honest connector status registry (no mocked connections, no secrets).
+app.get("/api/connectors/status", async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: "loopback only" });
+  const cfg = resolveRuntimeConfig();
+  let bridgeReachable: boolean | null = null;
+  let bridgeError: string | undefined;
+  if (cfg.localVoiceBridge.enabled) {
+    const health = await probeVoiceBridge(cfg.localVoiceBridge.baseUrl, { timeoutMs: 1200 });
+    bridgeReachable = health.reachable;
+    bridgeError = health.error;
+  }
+  const snapshot = buildConnectorStatusSnapshot({
+    geminiConfigured: cfg.geminiConfigured,
+    googleMapsConfigured: cfg.googleMapsConfigured,
+    ollamaConfigured: cfg.ollamaConfigured,
+    localVoiceBridgeEnabled: cfg.localVoiceBridge.enabled,
+    localVoiceBridgeReachable: bridgeReachable,
+    localVoiceBridgeError: bridgeError,
+    additionalSpendingLimitInr: cfg.additionalSpendingLimitInr,
+    cloudWorkerEnabled: cfg.cloudWorkerEnabled,
+  });
+  return res.json({ ok: true, ...snapshot });
 });
 
 // Durable episode log — append-only, loopback-only, behind the safety gate.
@@ -3043,14 +3139,36 @@ app.post("/api/tts", async (req, res) => {
 
     if (base64Audio) {
       const rawBuf = Buffer.from(base64Audio, "base64");
-      let finalAudioBase64 = base64Audio;
+      let wavBuf = rawBuf;
       if (rawBuf.length > 4 && rawBuf.toString("utf8", 0, 4) !== "RIFF") {
-        const wavBuf = pcmToWav(rawBuf, 24000, 1, 16);
-        finalAudioBase64 = wavBuf.toString("base64");
+        wavBuf = pcmToWav(rawBuf, 24000, 1, 16);
+      }
+
+      // Optional pass through standalone sibling Krix-Voice-Bridge (strictly opt-in,
+      // loopback-only, original WAV preserved on any failure or when disabled).
+      const runtimeCfg = resolveRuntimeConfig();
+      if (runtimeCfg.localVoiceBridge.enabled && req.body?.useVoiceBridge === true) {
+        const converted = await convertAudioWithBridge(wavBuf, {
+          baseUrl: runtimeCfg.localVoiceBridge.baseUrl,
+          voice: typeof req.body?.bridgeVoice === "string" ? req.body.bridgeVoice : undefined,
+          mimeType: "audio/wav",
+        });
+        return res.json({
+          audio: converted.audio.toString("base64"),
+          mimeType: converted.mimeType,
+          voice: targetVoice,
+          voiceBridge: {
+            used: true,
+            converted: converted.converted,
+            fallback: converted.fallback,
+            ...(converted.engine ? { engine: converted.engine } : {}),
+            ...(converted.reason ? { reason: converted.reason } : {}),
+          },
+        });
       }
 
       return res.json({
-        audio: finalAudioBase64,
+        audio: wavBuf.toString("base64"),
         mimeType: "audio/wav",
         voice: targetVoice,
       });

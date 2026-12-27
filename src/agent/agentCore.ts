@@ -11,7 +11,7 @@
  *  - no infinite loops: hard cap on steps and attempts
  *  - task state is persisted through the TaskStore after every mutation
  */
-import type { AgentTask, PlanStep, ToolResult, Verification, TaskVerification } from './types';
+import type { AgentTask, GoalEvidence, PlanStep, ToolResult, Verification, TaskVerification } from './types';
 import type { AgentEventBus } from './events';
 import type { EpisodeLogger } from './learning/episodeLog';
 import {
@@ -289,7 +289,7 @@ export class AgentCore {
           const memories = pkg.relevantMemories.slice(0, 8);
           if (memories.length > 0) {
             this.store.update(taskId, (t) => {
-              t.memoryContext = memories;
+              t.memoryContext = [...new Set([...(t.memoryContext ?? []), ...memories])].slice(0, 8);
             });
           }
         } else {
@@ -320,9 +320,29 @@ export class AgentCore {
       }
 
       // PLAN
+      const sameGoal = this.store.list().filter(previous =>
+        previous.id !== taskId && previous.plan && previous.goal.rawInput.trim().toLowerCase() === task.goal.rawInput.trim().toLowerCase() &&
+        previous.completedAt && Date.now() - previous.completedAt < 10 * 60_000).slice(0, 3);
+      const failureSignature = (previous: AgentTask) => {
+        const failed = previous.plan?.steps.find(step => step.status === 'failed' && step.result?.success === false);
+        return failed ? JSON.stringify([failed.toolName, failed.result?.errorKind, failed.result?.error]) : '';
+      };
+      const repeatedFailure = sameGoal.length === 3 && sameGoal.every(previous => previous.status === 'failed') &&
+        Boolean(failureSignature(sameGoal[0])) &&
+        sameGoal.every(previous => failureSignature(previous) === failureSignature(sameGoal[0]));
+      if (repeatedFailure) {
+        throw new Error('The same tool failure occurred on three recent attempts. The task was stopped before repeating it.');
+      }
       const plan = this.planner.makePlan(task.goal);
       if (plan.steps.length > this.maxSteps) {
-        plan.steps = plan.steps.slice(0, this.maxSteps);
+        throw new Error(`Plan exceeds the maximum of ${this.maxSteps} steps; no actions were taken.`);
+      }
+      if (plan.planningError) throw new Error(plan.planningError);
+      const unavailable = plan.steps.find((step) => !step.condition &&
+        !this.registry.get(step.toolName) &&
+        !(step.capability && this.registry.findByCapability(step.capability).length));
+      if (unavailable) {
+        throw new Error(`Required tool "${unavailable.toolName}" is unavailable; no actions were taken.`);
       }
       this.store.update(taskId, (t) => {
         t.plan = plan;
@@ -391,47 +411,72 @@ export class AgentCore {
    * 'pass', no evidence yields 'uncertain', failures are 'fail'. Cancelled
    * tasks get no verification (no claim either way).
    */
-  private finalizeTask(taskId: string, status: 'completed' | 'failed' | 'cancelled'): void {
+  private taskGoalEvidence(task: AgentTask): GoalEvidence {
+    const steps = task.plan?.steps ?? [];
+    const substantive = steps.filter((step) => step.toolName !== 'chat.report');
+    if (substantive.length === 1) {
+      const step = substantive[0];
+      if (step.toolName !== 'system.note' && step.status === 'completed' && step.result?.success) {
+        const tool = this.registry.get(step.result.toolId ?? step.toolName);
+        try {
+          const evidence = tool?.verifyGoal?.(task.goal, step);
+          if (evidence?.kind === 'independent' && evidence.source && evidence.detail) return evidence;
+        } catch {
+          // A verifier failure leaves the goal unconfirmed.
+        }
+      }
+    }
+    const reported = substantive.find((step) =>
+      step.toolName !== 'system.note' && step.status === 'completed' && step.result?.success);
+    if (reported) {
+      const tool = this.registry.get(reported.result?.toolId ?? reported.toolName);
+      const selfReported = tool?.verification?.strategy === 'self_reported';
+      return {
+        kind: selfReported ? 'self_reported' : 'tool_success',
+        source: reported.result?.toolId ?? reported.toolName,
+        detail: 'A tool returned successfully, but no independent check established the full goal.',
+      };
+    }
+    return { kind: 'none', source: 'task', detail: 'No substantive goal evidence was produced.' };
+  }
+
+  private finalizeTask(taskId: string, status: 'completed' | 'failed' | 'cancelled'): TaskVerification['outcome'] | undefined {
     const task = this.store.get(taskId);
     if (!task) return;
     let outcome: TaskVerification['outcome'] | undefined;
     if (status === 'completed' || status === 'failed') {
       const steps = task.plan?.steps ?? [];
       const uncertain = steps.filter((s) => s.status === 'uncertain').length;
-      const completed = steps.filter((s) => s.status === 'completed').length;
-      const evidenceSatisfied =
-        !!task.plan?.evidenceKey &&
-        resolveContextPath(task.context ?? {}, task.plan.evidenceKey) !== undefined;
+      const evidence = this.taskGoalEvidence(task);
       let reason: string;
       if (status === 'failed') {
         outcome = 'fail';
         reason = task.error || 'task failed';
-      } else if (evidenceSatisfied) {
-        // Objective evidence is the strongest verification — it satisfies the
-        // goal even if individual step verifications were incomplete.
+      } else if (evidence.kind === 'independent' && uncertain === 0) {
         outcome = 'pass';
-        reason = 'objective evidence present in task context';
-      } else if (uncertain > 0) {
-        outcome = 'uncertain';
-        reason = `${uncertain} step(s) completed with incomplete verification evidence`;
-      } else if (completed > 0) {
-        outcome = 'pass';
-        reason = `all ${completed} executed step(s) verified`;
+        reason = evidence.detail;
       } else {
-        outcome = 'uncertain';
-        reason = 'no verifiable evidence produced';
+        outcome = uncertain > 0 && steps.some((s) => s.status === 'completed' && s.toolName !== 'system.note')
+          ? 'partial' : 'uncertain';
+        reason = evidence.detail;
       }
       this.store.update(taskId, (t) => {
+        if (status === 'completed' && outcome !== 'pass') {
+          t.status = 'uncertain';
+          t.summary = this.buildSummary(t);
+        }
         t.verification = {
           outcome,
           expected: t.goal.description.slice(0, 200),
           actual: (t.summary || '').split('\n')[0].slice(0, 200),
           reason,
           checkedAt: Date.now(),
+          evidence,
         };
       });
     }
-    this.cycleTrace.finish(taskId, status, outcome);
+    this.cycleTrace.finish(taskId, this.store.get(taskId)?.status ?? status, outcome);
+    return outcome;
   }
 
   /**
@@ -864,21 +909,21 @@ export class AgentCore {
       // ---- Objective completion check (Phase 10): when the plan's evidence
       // key has been produced, the objective is achieved — remaining steps
       // are unnecessary and are skipped rather than blindly executed.
-      if (plan.evidenceKey) {
+      if (plan.evidenceKey && this.taskGoalEvidence(this.store.get(task.id)!).kind === 'independent') {
         const ctxNow = this.store.get(task.id)!.context ?? {};
         if (resolveContextPath(ctxNow, plan.evidenceKey) !== undefined) {
           this.markRemaining(plan, index + 1, 'skipped');
-          this.planning?.finishTask(task.id, 'completed');
           this.store.update(task.id, (t) => {
             t.status = 'completed';
             t.completedAt = Date.now();
             t.summary = this.buildSummary(t);
           });
-          this.finalizeTask(task.id, 'completed');
+          const outcome = this.finalizeTask(task.id, 'completed');
+          this.planning?.finishTask(task.id, outcome === 'pass' ? 'completed' : 'uncertain');
           this.events.emit({
-            name: 'TASK_COMPLETED',
+            name: outcome === 'pass' ? 'TASK_COMPLETED' : 'TASK_UNCERTAIN',
             taskId: task.id,
-            payload: { summary: this.store.get(task.id)?.summary, reason: 'objective evidence produced early' },
+            payload: { summary: this.store.get(task.id)?.summary, verification: outcome },
             timestamp: Date.now(),
           });
           if (this.episodeLogger) {
@@ -898,14 +943,19 @@ export class AgentCore {
     // so lifecycle consumers observe the end of the cycle, but consolidation
     // refuses to learn from uncertain tasks (verification gate).
     const anyUncertain = plan.steps.some((s) => s.status === 'uncertain');
-    this.planning?.finishTask(task.id, anyUncertain ? 'uncertain' : 'completed');
     this.store.update(task.id, (t) => {
       t.status = anyUncertain ? 'uncertain' : 'completed';
       t.completedAt = Date.now();
       t.summary = this.buildSummary(t);
     });
-    this.finalizeTask(task.id, 'completed');
-    this.events.emit({ name: 'TASK_COMPLETED', taskId: task.id, payload: { summary: this.store.get(task.id)?.summary, verification: anyUncertain ? 'uncertain' : 'pass' }, timestamp: Date.now() });
+    const outcome = this.finalizeTask(task.id, 'completed');
+    this.planning?.finishTask(task.id, outcome === 'pass' ? 'completed' : 'uncertain');
+    this.events.emit({
+      name: outcome === 'pass' ? 'TASK_COMPLETED' : 'TASK_UNCERTAIN',
+      taskId: task.id,
+      payload: { summary: this.store.get(task.id)?.summary, verification: outcome },
+      timestamp: Date.now(),
+    });
     if (this.episodeLogger) {
       this.recordTaskEpisode(task, lastAchieve);
     } else {
@@ -1017,7 +1067,7 @@ export class AgentCore {
         ? `Unknown tool "${step.toolName}" (no tool available for capability "${step.capability}")`
         : `Unknown tool "${step.toolName}"`;
       step.attempts = 1;
-      this.events.emit({ name: 'TOOL_FAILED', taskId: task.id, stepId: step.id, payload: { error: step.error }, timestamp: Date.now() });
+      this.events.emit({ name: 'TOOL_FAILED', taskId: task.id, stepId: step.id, payload: { tool: step.toolName, error: step.error }, timestamp: Date.now() });
       return step;
     }
 
@@ -1043,6 +1093,7 @@ export class AgentCore {
       this.events.emit({ name: 'TOOL_INVOKED', taskId: task.id, stepId: step.id, payload: { tool: tool.name, selectedVia: resolved.reason, input: safePreview(step.input) }, timestamp: Date.now() });
 
       let result: ToolResult | null = null;
+      let executionThrew = false;
       try {
         result = await withTimeoutAndAbort(
           this.registry.execute(tool.name, step.input, {
@@ -1059,6 +1110,7 @@ export class AgentCore {
           { timeoutMs: effectiveTimeout, signal }
         );
       } catch (err: any) {
+        executionThrew = true;
         if (signal.aborted) {
           step.status = 'cancelled';
           step.finishedAt = Date.now();
@@ -1082,12 +1134,18 @@ export class AgentCore {
         // produce full evidence — recorded as 'uncertain', not 'completed'.
         const uncertain = (result.output as any)?.uncertain === true;
         step.status = uncertain ? 'uncertain' : 'completed';
-        step.verified = verified && !uncertain;
-        result.verified = verified && !uncertain;
         step.result = result;
+        let goalEvidence: GoalEvidence | undefined;
+        try {
+          if (!uncertain) goalEvidence = tool.verifyGoal?.(task.goal, step);
+        } catch {
+          // Verification errors cannot establish evidence.
+        }
+        step.verified = goalEvidence?.kind === 'independent';
+        result.verified = step.verified;
         step.error = undefined;
         step.finishedAt = Date.now();
-        this.events.emit({ name: 'TOOL_VERIFIED', taskId: task.id, stepId: step.id, payload: { tool: tool.name, strategy: step.verification?.type ?? tool.verification?.strategy ?? 'tool_success', uncertain }, timestamp: Date.now() });
+        if (step.verified) this.events.emit({ name: 'TOOL_VERIFIED', taskId: task.id, stepId: step.id, payload: { tool: tool.name, strategy: goalEvidence?.source, uncertain }, timestamp: Date.now() });
         this.events.emit({ name: 'TASK_STEP_COMPLETED', taskId: task.id, stepId: step.id, payload: { description: step.description, result, uncertain, ui: result.ui ?? [] }, timestamp: Date.now() });
         return step;
       }
@@ -1099,7 +1157,10 @@ export class AgentCore {
       step.result = result;
       step.finishedAt = Date.now();
 
-      this.events.emit({ name: 'TOOL_FAILED', taskId: task.id, stepId: step.id, payload: { tool: tool.name, error: errorText, attempt }, timestamp: Date.now() });
+      // The registry already emits tool failures for returned results.
+      if (executionThrew || result.success) {
+        this.events.emit({ name: 'TOOL_FAILED', taskId: task.id, stepId: step.id, payload: { tool: tool.name, error: errorText, attempt }, timestamp: Date.now() });
+      }
 
       const canRetry = attempt < maxAttempts && this.isRetryable(result) && !signal.aborted;
       if (canRetry) {
@@ -1154,7 +1215,7 @@ export class AgentCore {
         return serialized.includes(verification.expected.toLowerCase());
       }
       default:
-        return result.success;
+        return false;
     }
   }
 
@@ -1219,6 +1280,8 @@ export class AgentCore {
     const header =
       task.status === 'completed'
         ? `All ${steps.length} steps completed.`
+        : task.status === 'uncertain'
+        ? 'I could not independently confirm the requested goal.'
         : task.status === 'failed'
         ? `I completed ${completed} of ${steps.length} steps, then stopped because of a failure.`
         : `Task ended in state "${task.status}".`;

@@ -362,6 +362,7 @@ export class AdaptiveObserver {
       else this.endTask(this.activeTaskId ?? '');
     };
     on('TASK_COMPLETED', endTask);
+    on('TASK_UNCERTAIN', endTask);
     on('TASK_FAILED', endTask);
     on('TASK_CANCELLED', endTask);
 

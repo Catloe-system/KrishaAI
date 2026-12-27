@@ -12,8 +12,20 @@
 
 export type MouseButton = 'left' | 'right' | 'middle';
 
+export interface ScreenElement {
+  /** UI Automation id (may be empty). */
+  id?: string;
+  /** Accessible name — what the user would read on screen. */
+  name: string;
+  /** Control role / type (optional). */
+  role?: string;
+  /** Screen-space bounding box in pixels. */
+  bounds: { x: number; y: number; width: number; height: number };
+}
+
 export type Action =
-  | { type: 'click'; x: number; y: number; button?: MouseButton; double?: boolean }
+  | { type: 'click'; x: number; y: number; button?: MouseButton; double?: boolean; text?: string }
+  | { type: 'click_text'; text: string; button?: MouseButton; double?: boolean }
   | { type: 'move'; x: number; y: number }
   | { type: 'type'; text: string }
   /** Key or chord, e.g. "enter", "escape", "ctrl+l", "win". */
@@ -44,6 +56,8 @@ export interface RawObservation {
    */
   fingerprint?: string;
   screen?: { width: number; height: number };
+  /** Accessible UI elements with screen bounds, when the driver can provide them. */
+  elements?: ScreenElement[];
 }
 
 export interface Observation extends RawObservation {
@@ -62,6 +76,8 @@ export interface DriverCapabilities {
   launch: boolean;
   /** perform({type:'focus'}) is implemented. */
   focus: boolean;
+  /** perform({type:'click_text'}) is supported via grounded UI Automation bounds. */
+  clickText?: boolean;
 }
 
 export interface ElementQuery {

@@ -13,6 +13,7 @@ export type AgentEventName =
   | 'TASK_STEP_RETRY'
   | 'TASK_STEP_SKIPPED'
   | 'TASK_COMPLETED'
+  | 'TASK_UNCERTAIN'
   | 'TASK_FAILED'
   | 'TASK_CANCELLED'
   | 'TOOL_REGISTERED'
@@ -199,4 +200,17 @@ export class AgentEventBus {
     this.handlers.clear();
     this.recent = [];
   }
+}
+/** Payload shared by tool outcome consumers. Success here describes execution. */
+export interface ToolOutcomePayload {
+  tool: string;
+  durationMs?: number;
+  error?: string;
+  verified?: boolean;
+}
+
+export function toolOutcomeName(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const tool = (payload as Partial<ToolOutcomePayload>).tool;
+  return typeof tool === 'string' && tool.length > 0 ? tool : undefined;
 }

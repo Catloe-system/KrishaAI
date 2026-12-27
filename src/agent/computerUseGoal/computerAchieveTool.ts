@@ -73,7 +73,19 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
       verification: {
         strategy: 'self_reported',
         description:
-          'The runner re-observes the screen after every action and only reports success when an independent check (deterministic routine, declared on-screen criteria, or quoted on-screen text) confirms the goal; otherwise it reports what it could not confirm.',
+          'The runner re-observes the screen after each action. Goal completion requires a deterministic verifier.',
+      },
+      verifyGoal(goal, step) {
+        const requested = String(step.input.goal ?? '').trim();
+        const output = step.result?.output as { verified?: boolean; verification?: { method?: string }; route?: string; actions?: number } | undefined;
+        const method = output?.verification?.method;
+        if (!requested || requested !== goal.rawInput.trim() || output?.verified !== true ||
+            method !== 'verifier') return undefined;
+        return {
+          kind: 'independent', source: 'computer.goal_runner',
+          detail: `Goal runner confirmed the requested goal using ${method}.`,
+          ...(output.route === 'recipe' && (output.actions ?? 0) > 0 ? { effect: 'state_changing' as const } : {}),
+        };
       },
       timeoutMs: maxMs + 20_000,
       retryPolicy: { maxAttempts: 1 }, // never auto-retry: a retry would repeat real clicks and keystrokes
@@ -103,7 +115,7 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
         // could not confirm it, and the Agent Core must not mark the step
         // completed - it would report 'pass' and even learn a reusable skill
         // from an unverified run.
-        if (result.status === 'success' && result.verified) {
+        if (result.status === 'success' && result.verified && result.verification?.method === 'verifier') {
           return ok({
             output: {
               // The spoken/shown answer is result.message — the runner's own

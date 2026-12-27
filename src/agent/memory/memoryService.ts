@@ -12,8 +12,8 @@
  * detectConflicts() — find contradictory preference pairs
  * rankRelevance()   — score records against a query
  */
-import type { MemoryCategory, MemoryConflict, MemoryRecord, MemorySource } from './memoryTypes';
-import { CATEGORY_IMPORTANCE, SOURCE_CONFIDENCE, MAX_DISPLAY_MEMORIES } from './memoryTypes';
+import type { MemoryCategory, MemoryConflict, MemoryRecord, MemorySource, ExtractedMemoryCandidate } from './memoryTypes';
+import { CATEGORY_IMPORTANCE, SOURCE_CONFIDENCE, MAX_DISPLAY_MEMORIES, isUserMemory } from './memoryTypes';
 import { MemoryStore } from './memoryStore';
 import type { StorageAdapter } from './memoryStore';
 import { localStorageAdapter } from '../taskState';
@@ -40,6 +40,12 @@ export interface RankOptions {
   limit?: number;
   categories?: MemoryCategory[];
   includeInvalid?: boolean;
+}
+
+/** Recognize an explicit, standalone statement of how to address the user. */
+export function explicitAddressName(input: string): string | null {
+  const match = input.trim().match(/^(?:please\s+)?(?:call me|my nickname is|my name is)\s+([\p{L}][\p{L} '\-]{0,38}[\p{L}])\s*[.!]?$/iu);
+  return match ? match[1].trim() : null;
 }
 
 /** Patterns that mark content as a secret — never stored as ordinary memory. */
@@ -180,9 +186,53 @@ export class MemoryService {
     return this.store.records;
   }
 
+  rememberAddressName(input: string): void {
+    const name = explicitAddressName(input);
+    if (!name || this.store.writeBlockedReason) return;
+    const previous = this.store.records.filter((r) => r.valid && r.metadata?.subject === 'user.addressName');
+    if (previous.some((r) => r.metadata?.value === name)) return;
+    const result = this.remember(`User prefers to be called ${name}`, {
+      category: 'preference',
+      source: 'conversation_extract',
+      confidence: 0.9,
+      metadata: { subject: 'user.addressName', value: name, confirmation: 'explicit' },
+    });
+    if (result.action === 'rejected') return;
+    for (const record of previous) {
+      if (record.id !== result.record.id) {
+        record.valid = false;
+        record.supersededBy = result.record.id;
+        record.updatedAt = Date.now();
+      }
+    }
+    this.store.persist();
+  }
+
+  /** Shared intake for inline chat and delegated tasks. */
+  recordUserInput(input: string): void {
+    this.rememberAddressName(input);
+    if (detectCorrection(input).durable) {
+      this.remember(input, { category: 'correction', source: 'user_correction', tags: ['correction'],
+        metadata: { confirmation: 'explicit' } });
+    }
+  }
+
+  rememberExtracted(candidate: ExtractedMemoryCandidate): RememberOutcome {
+    if (!candidate || typeof candidate.content !== 'string' || candidate.content.length > 400 ||
+        !['semantic', 'preference', 'long_term'].includes(candidate.category) ||
+        candidate.source !== 'conversation_extract' || candidate.confirmation !== 'unconfirmed') {
+      return { action: 'rejected', reason: 'Invalid extracted memory candidate' };
+    }
+    return this.remember(candidate.content, {
+      category: candidate.category, source: candidate.source,
+      metadata: { confirmation: candidate.confirmation },
+    });
+  }
+
   // ------------------------------------------------------------------ remember
 
   remember(text: string, options: RememberOptions = {}): RememberOutcome {
+    if (this.store.writeBlockedReason) return { action: 'rejected', reason: this.store.writeBlockedReason };
     const clean = text.trim();
     if (!clean) return { action: 'rejected', reason: 'empty' };
 
@@ -203,7 +253,9 @@ export class MemoryService {
     const source = options.source ?? 'conversation_extract';
 
     // ---- duplicate detection: merge into the closest existing record
-    const validRecords = this.store.records.filter((r) => r.valid);
+    const validRecords = this.store.records.filter((r) => r.valid &&
+      (!options.metadata?.subject || (r.metadata?.subject === options.metadata.subject &&
+        r.metadata?.value === options.metadata.value)));
     let bestMatch: MemoryRecord | null = null;
     let bestScore = 0;
     for (const record of validRecords) {
@@ -293,7 +345,13 @@ export class MemoryService {
   /** Relevant memories for a task/message — never the whole database. */
   recall(query: string, options: RankOptions = {}): MemoryRecord[] {
     const limit = options.limit ?? 8;
-    const top = this.rankRelevance(query, undefined, {
+    const tokens = new Set(tokenize(query));
+    const addressQuery = /\b(?:my (?:name|nickname)|what (?:am i called|should you call me)|who am i)\b/i.test(query);
+    const candidates = this.store.records.filter((r) =>
+      (options.categories ? (options.includeInvalid || r.valid) : isUserMemory(r)) &&
+      ((addressQuery && r.metadata?.subject === 'user.addressName') ||
+        tokenize(r.content).some((token) => tokens.has(token))));
+    const top = this.rankRelevance(query, candidates, {
       ...options,
       limit: limit * 3,
     });
@@ -346,6 +404,7 @@ export class MemoryService {
   }
 
   update(id: string, content: string): MemoryRecord | null {
+    if (this.store.writeBlockedReason) return null;
     const record = this.get(id);
     if (!record) return null;
     record.content = content.trim();
@@ -360,6 +419,7 @@ export class MemoryService {
    * record instead of creating a duplicate. Deterministic and bounded.
    */
   confirmRecurrence(id: string, bump = 0.05, maxConfidence = 0.9, lastConfirmedAt?: number): MemoryRecord | null {
+    if (this.store.writeBlockedReason) return null;
     const record = this.get(id);
     if (!record) return null;
     record.confidence = clamp(Math.min(maxConfidence, Math.max(record.confidence, 0) + bump), 0, 1);
@@ -375,6 +435,7 @@ export class MemoryService {
 
   /** Merge two records into one (keeping the stronger metadata). */
   merge(idA: string, idB: string, content?: string): MemoryRecord | null {
+    if (this.store.writeBlockedReason) return null;
     const a = this.get(idA);
     const b = this.get(idB);
     if (!a || !b || a.id === b.id) return null;
@@ -389,6 +450,7 @@ export class MemoryService {
   }
 
   forget(id: string): boolean {
+    if (this.store.writeBlockedReason) return false;
     const index = this.store.records.findIndex((r) => r.id === id);
     if (index === -1) return false;
     this.store.records.splice(index, 1);
@@ -397,6 +459,7 @@ export class MemoryService {
   }
 
   invalidate(id: string, supersededBy?: string): boolean {
+    if (this.store.writeBlockedReason) return false;
     const record = this.get(id);
     if (!record) return false;
     record.valid = false;
@@ -447,10 +510,15 @@ export class MemoryService {
     return this.store.displayStrings();
   }
 
+  displayRecords(): MemoryRecord[] {
+    return this.store.records.filter(isUserMemory)
+      .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_DISPLAY_MEMORIES);
+  }
+
   /** Resolve the record behind display position `index` (index-based UI). */
   resolveDisplayIndex(index: number): MemoryRecord | null {
     const ordered = this.store.records
-      .filter((r) => r.valid)
+      .filter(isUserMemory)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, MAX_DISPLAY_MEMORIES);
     return ordered[index] ?? null;

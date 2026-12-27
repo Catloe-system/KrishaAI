@@ -18,3 +18,4 @@ export * from './telemetry';
 export { CachedClassifier } from './classifier';
 export type { CachedClassifierOptions } from './classifier';
 export { createRoutingTools } from './routingTools';
+export * from './providers';

@@ -24,9 +24,9 @@ import { ToolRegistry } from '../src/agent/toolRegistry';
 import { MemoryStorage, TaskStore } from '../src/agent/taskState';
 import {
   LearningOrchestrator,
-  createFileStorageAdapter,
   formatLearningContext,
 } from '../src/agent/learning';
+import { createFileStorageAdapter } from '../src/agent/learning/learningFileAdapter';
 
 let passed = 0;
 let failed = 0;
@@ -175,18 +175,21 @@ async function run() {
       let observedLearnedContext: string | undefined;
 
       registry.register({
-        name: 'system.note',
-        description: 'Record a note',
-        category: 'system',
-        capabilities: ['system.note'],
+        name: 'fixture.inspect',
+        description: 'Inspect the fixture protocol',
+        category: 'fixture',
+        capabilities: ['fixture.inspect'],
         riskLevel: 'low',
         execute: async (_input, ctx) => {
           observedLearnedContext = ctx.learnedContext;
           return {
             success: true,
-            output: { noted: true, usedLearnedContext: Boolean(ctx.learnedContext) },
+            output: { header: '0xA7', usedLearnedContext: Boolean(ctx.learnedContext) },
           };
         },
+        verifyGoal: (_goal, step) => (step.result?.output as { header?: string })?.header === '0xA7'
+          ? { kind: 'independent', source: 'fixture.protocol', detail: 'Fixture header matched.', effect: 'read_only' }
+          : undefined,
       });
 
       const core = new AgentCore({
@@ -194,6 +197,13 @@ async function run() {
         events: bus,
         store: new TaskStore(new MemoryStorage()),
         learningProvider: (input) => restartedOrch.buildReasoningContext(input),
+        planner: {
+          makePlan: goal => ({ goal, createdAt: Date.now(), revision: 1, steps: [{
+            id: 'inspect', toolName: 'fixture.inspect', description: 'Inspect fixture header',
+            input: {}, status: 'pending', attempts: 0,
+          }] }),
+          proposeAlternative: () => null,
+        },
       });
 
       const task = await core.submit('Check what header byte KrixProtocol uses');

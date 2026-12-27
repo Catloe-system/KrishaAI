@@ -159,13 +159,14 @@ export function buildEpisodeRecord(
     (task.plan?.skillFrom ? 'skill' : 'agent');
 
   let outcome: EpisodeRecord['outcome'] = 'uncertain';
-  if (task.status === 'completed') outcome = 'pass';
+  if (task.status === 'completed' && task.verification?.outcome === 'pass' &&
+      task.verification.evidence?.kind === 'independent') outcome = 'pass';
   else if (task.status === 'failed' || task.status === 'cancelled') outcome = 'fail';
   else if (task.status === 'uncertain') outcome = 'uncertain';
 
   // verified is true ONLY when an independent verifier confirmed real state
   // (computer.achieve output.verified or a universal domain verifier).
-  const verified = achieve?.verified === true || extra?.verifier?.verified === true;
+  const verified = outcome === 'pass';
   const duration_ms = Math.max(0, (task.completedAt ?? task.updatedAt) - task.createdAt);
 
   const record: EpisodeRecord = {

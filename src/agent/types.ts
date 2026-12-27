@@ -58,6 +58,12 @@ export interface PlanStep {
   condition?: import('./context').StepCondition;
   /** Steps that must have completed before this one runs (Phase 10). */
   dependsOn?: string[];
+  /** Optional tie-break hint for the context-aware tool selector (never overrides risk/safety). */
+  toolPreference?: string[];
+  /** Human-readable intent describing why this step exists. */
+  intent?: string;
+  /** Human-readable reasoning explaining selection and dependencies. */
+  reasoning?: string;
 }
 
 export interface AgentGoal {
@@ -73,12 +79,16 @@ export interface AgentPlan {
   revision: number;
   /** Human-readable objective (Phase 10). */
   objective?: string;
+  /** A plan with incomplete coverage must never begin execution. */
+  planningError?: string;
   /** When task context has this key, the objective is achieved and remaining steps are skipped (Phase 10). */
   evidenceKey?: string;
   /** Set when the plan was instantiated from a learned workflow (Phase 12). */
   learnedFrom?: { workflowId: string; version: number; score: number };
   /** Set when the plan was instantiated from a validated learned skill (Learned Skills v1). */
   skillFrom?: { skillId: string; version: number; score: number };
+  /** Summary of how the objective was decomposed into bounded steps. */
+  objectiveReasoning?: string;
 }
 
 export type TaskStatus =
@@ -108,6 +118,8 @@ export interface AgentTask {
   summary?: string;
   /** Relevant memories recalled for this task's input (Phase 2). */
   memoryContext?: string[];
+  /** Structured provenance for memories recalled for this task. */
+  memoryRecords?: import('./memory/memoryTypes').MemoryRecord[];
   /** Formatted learned knowledge, corrections, and verified skills (Learning Mechanism). */
   learnedContext?: string;
   /** Structured scratchpad carrying results between steps (Phase 10). */
@@ -122,7 +134,7 @@ export interface AgentTask {
 
 /** Goal/result comparison recorded when a task reaches a terminal state. */
 export interface TaskVerification {
-  outcome: 'pass' | 'uncertain' | 'fail';
+  outcome: 'pass' | 'partial' | 'uncertain' | 'fail';
   /** What the goal asked for (bounded). */
   expected: string;
   /** What the evidence says was actually achieved (bounded). */
@@ -130,6 +142,17 @@ export interface TaskVerification {
   /** Why this outcome was reached (explainability). */
   reason: string;
   checkedAt: number;
+  evidence?: GoalEvidence;
+}
+
+export type GoalEvidenceKind = 'independent' | 'tool_success' | 'self_reported' | 'none';
+
+/** Evidence for the requested goal, separate from a tool's execution result. */
+export interface GoalEvidence {
+  kind: GoalEvidenceKind;
+  source: string;
+  detail: string;
+  effect?: 'read_only' | 'state_changing';
 }
 
 /** Structured tool result — every tool must return this (Phase 3 contract). */
@@ -257,6 +280,11 @@ export interface AgentTool {
   inputSchema?: ToolInputSchema;
   /** Verification strategy exposed to the Agent Core. */
   verification?: ToolVerification;
+  /**
+   * Interpret independently observed goal evidence for a single substantive
+   * step. Return undefined when the result does not establish this goal.
+   */
+  verifyGoal?: (goal: AgentGoal, step: PlanStep) => GoalEvidence | undefined;
   /** Tool-specific timeout override (ms). */
   timeoutMs?: number;
   /** Tool-specific retry overrides. */

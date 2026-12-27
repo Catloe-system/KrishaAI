@@ -19,5 +19,7 @@ export { scanProject, detectChanges } from './projectScanner';
 export type { ScanResult } from './projectScanner';
 export { ProjectEngine } from './projectEngine';
 export type { ProjectEngineOptions, IndexOutcome } from './projectEngine';
+export { buildProjectBriefing, summarizeProjectBriefing } from './projectBriefing';
+export type { ProjectBriefing } from './projectBriefing';
 export { createProjectTools } from './projectTools';
 export type { ProjectToolsDeps } from './projectTools';

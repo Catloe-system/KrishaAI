@@ -13,6 +13,7 @@ import { ok, fail } from '../types';
 import type { ObserverErrorKind, ScreenState } from './visionTypes';
 import { ObserverError } from './visionTypes';
 import type { ScreenObserver } from './screenObserver';
+import { LocalOcrError } from './ocrFrame';
 import { spfScreenItem } from '../spf/index';
 
 const SCREEN_VERIFICATION = {
@@ -31,6 +32,12 @@ const ERROR_KIND_MAP: Record<ObserverErrorKind, ToolErrorKind> = {
 };
 
 function mapObserverError(err: unknown): ToolResult {
+  if (err instanceof LocalOcrError) {
+    return {
+      ...fail(err.message, { errorKind: ERROR_KIND_MAP[err.kind], retryable: false }),
+      output: { ocrAttempted: err.ocrAttempted, ocrFailure: err.ocrFailure },
+    };
+  }
   if (err instanceof ObserverError) {
     const retryable = err.kind === 'capture_failed' || err.kind === 'analysis_failed' || err.kind === 'timeout';
     return fail(err.message, { errorKind: ERROR_KIND_MAP[err.kind], retryable });
@@ -96,10 +103,18 @@ export function createScreenTools(observer: ScreenObserver): AgentTool[] {
       async execute(input): Promise<ToolResult> {
         try {
           const state = await observer.getCurrentState({
-            analyze: (input.analyze as 'auto' | 'cloud' | undefined) ?? 'auto',
+            analyze: (input.analyze as 'auto' | 'cloud' | 'local' | undefined) ?? 'auto',
             question: typeof input.question === 'string' ? input.question : undefined,
             maxAgeMs: typeof input.maxAgeMs === 'number' ? input.maxAgeMs : undefined,
           });
+          if (state.analysis.provider === 'local_ocr' && !state.analysis.texts.some(item => item.text.trim())) {
+            return mapObserverError(new LocalOcrError('no_text', true));
+          }
+          if (state.analysis.provider === 'local_pixel_heuristics' &&
+              !state.analysis.texts.some(item => item.text.trim()) &&
+              !state.analysis.elements.some(item => item.text?.trim())) {
+            return mapObserverError(new LocalOcrError('provider_unavailable', false));
+          }
           return ok({ output: stateOutput(state), state: { lastScreenStateId: state.id } });
         } catch (err) {
           return mapObserverError(err);

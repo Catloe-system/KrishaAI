@@ -311,10 +311,25 @@ export interface StepClassification {
   input: Record<string, unknown>;
 }
 
+/** Read the recorded briefing for an explicitly named project root. */
+export function classifyProjectBriefing(text: string): StepClassification | null {
+  const match = text.trim().match(/^(?:please\s+)?(?:show\s+(?:me\s+)?(?:the\s+)?|give\s+me\s+(?:the\s+)?|)project\s+briefing\s+for\s+(.+)$/i);
+  if (!match) return null;
+  const root = match[1].trim().replace(/^["']|["']$/g, '');
+  if (!root || root.length > 500) return null;
+  return {
+    toolName: 'project.status',
+    capability: 'project.status',
+    description: 'Read the recorded project briefing',
+    input: { root },
+  };
+}
+
 /** True when the request should be handled by the Agent Core instead of the single-shot chat flow. */
 export function isMultiStepRequest(text: string): boolean {
   const clean = text.trim();
   if (clean.length < 8) return false;
+  if (classifyProjectBriefing(clean)) return true;
 
   // A COMPOUND SCREEN TASK ("open Calculator and do 1+1") is one clause to the
   // splitter, but it is still a multi-step task: it must reach the Agent Core
@@ -1094,6 +1109,8 @@ export function isDiagnosticIntent(text: string): boolean {
 export function classifyStep(clause: string): StepClassification | null {
   const text = clause.trim();
   if (!text) return null;
+  const projectBriefing = classifyProjectBriefing(text);
+  if (projectBriefing) return projectBriefing;
 
   // These requests are expanded into a dedicated multi-step workflow by
   // HeuristicPlanner. Keep embedded verbs such as "open it" or "send it" from
@@ -1432,6 +1449,18 @@ function slugifyTopic(topic: string): string {
 
 export class HeuristicPlanner implements Planner {
   makePlan(goal: AgentGoal): AgentPlan {
+    const plan = this.buildPlan(goal);
+    const unclassified = plan.steps.find((step) => step.toolName === 'system.note');
+    if (unclassified) {
+      plan.planningError = `Cannot execute every requested action. ${unclassified.description}`;
+    }
+    if (splitIntoClauses(goal.rawInput).length > MAX_PLAN_STEPS) {
+      plan.planningError = 'The request exceeds the supported plan length.';
+    }
+    return plan;
+  }
+
+  private buildPlan(goal: AgentGoal): AgentPlan {
     const clauses = splitIntoClauses(goal.rawInput);
     const usableClauses = clauses.length > 0 ? clauses : [goal.rawInput];
     const steps: PlanStep[] = [];
@@ -1620,8 +1649,11 @@ export class HeuristicPlanner implements Planner {
     // independent verification. This runs before per-clause planning so a
     // single click/type result can never finish the task on its own; the
     // step's verified message becomes the final answer (agentCore summary).
-    const achieveGoalText = (goal.description || goal.rawInput).trim();
-    if (isComputerAchieveRequest(achieveGoalText)) {
+    const achieveGoalText = goal.rawInput.trim();
+    const explicitAppTyping = /^(?:in|on)\s+[^,.]{1,60},\s*(?:please\s+)?type\b/i.test(achieveGoalText);
+    const openSearchPlay = /\bopen\s+youtube\b/i.test(achieveGoalText) &&
+      /\bsearch\b/i.test(achieveGoalText) && /\bplay\b/i.test(achieveGoalText);
+    if (explicitAppTyping || openSearchPlay || isComputerAchieveRequest(achieveGoalText)) {
       steps.push({
         id: `step_${now}_1`,
         description: `Achieve on screen: ${achieveGoalText.slice(0, 80)}`,

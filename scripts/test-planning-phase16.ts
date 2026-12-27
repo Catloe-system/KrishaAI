@@ -16,6 +16,7 @@ import { strategyOptions, preferredPlan } from '../src/agent/planning/strategySe
 import { DEFAULT_PLAN_LIMITS, type PlanNode } from '../src/agent/planning/planningTypes';
 import { createSystemNoteTool } from '../src/agent/system/systemTools';
 import type { PlanStep, ToolResult, AgentTool } from '../src/agent/types';
+import type { Planner } from '../src/agent/planner';
 
 let passed = 0;
 let failed = 0;
@@ -51,6 +52,15 @@ function makeStep(id: string, toolName: string, opts: Partial<PlanStep> = {}): P
     dependsOn: opts.dependsOn,
     outputKey: opts.outputKey,
     condition: opts.condition,
+  };
+}
+
+// Exercise hierarchical planning independently of intent routing. Screen
+// requests can now resolve to the computer.achieve orchestrator.
+function fixedPlanner(steps: PlanStep[]): Planner {
+  return {
+    makePlan: (goal) => ({ goal, steps, createdAt: now(), revision: 1 }),
+    proposeAlternative: () => null,
   };
 }
 
@@ -167,9 +177,9 @@ console.log('4. engine attach + lifecycle + verified completion');
   const engine = new PlanEngine({ registry, events: bus, now });
   const permissions = new PermissionManager();
   const store = new TaskStore();
-  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, stepTimeoutMs: 5_000 });
+  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, planner: fixedPlanner([makeStep('s1', 'computer.click')]), stepTimeoutMs: 5_000 });
   const task = await core.submit('click the button');
-  assert(task.status === 'completed', 'simple plan completes (test 1: execution order A→B→C)');
+  assert(task.status === 'completed', 'simple plan completes');
   const diag = engine.diagnostics(task.id);
   assert(diag !== undefined && diag.status === 'completed', 'diagnostics report completed plan');
   assert(diag !== undefined && diag.replanCount === 0 && diag.nodeCount > 0, 'no replans; coherent node count');
@@ -213,7 +223,7 @@ console.log('5. failed node → recovery → bounded replanning');
   permissions.grant('screen.observation');
   const engine = new PlanEngine({ registry, events: bus, permissions, now, limits: { maxReplansPerTask: 2, maxRepeatedFailures: 2 } });
   const store = new TaskStore();
-  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, stepTimeoutMs: 5_000, retryDelayMs: 1, maxAttemptsPerStep: 1 });
+  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, planner: fixedPlanner([makeStep('s1', 'computer.click')]), stepTimeoutMs: 5_000, retryDelayMs: 1, maxAttemptsPerStep: 1 });
   const task = await core.submit('click the broken button');
   // 1 original failure + diagnosis + retry → retry fails → repeated-failure refusal
   assert(task.status === 'failed', 'task fails honestly after bounded replanning (test 5)');
@@ -310,7 +320,7 @@ console.log('8. missing permission blocks execution');
   const permissions = new PermissionManager(); // mouse.control NOT granted
   const engine = new PlanEngine({ registry, events: bus, permissions, now });
   const store = new TaskStore();
-  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, stepTimeoutMs: 5_000, maxAttemptsPerStep: 1 });
+  const core = new AgentCore({ registry, events: bus, store, permissions, planning: engine, planner: fixedPlanner([makeStep('s1', 'computer.click', { capability: 'computer.click' })]), stepTimeoutMs: 5_000, maxAttemptsPerStep: 1 });
   const task = await core.submit('click without permission');
   assert(task.status === 'failed', 'task fails when the permission is missing (test 8)');
   assert((task.error ?? '').toLowerCase().includes('permission'), 'registry permission gate refused the action');

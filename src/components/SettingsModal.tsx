@@ -22,6 +22,7 @@ import {
 import { CompanionSettings, VoiceModel, LanguagePreference } from '../types';
 import { speakKrishaText, stopKrishaSpeech } from '../utils/audio';
 import { createKrishaBackupBundle, restoreKrishaBackupBundle } from '../utils/storage';
+import { SystemStatusPanel } from './SystemStatusPanel';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -111,6 +112,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
   const [copiedBackup, setCopiedBackup] = useState(false);
+  const [activeTab, setActiveTab] = useState<'companion' | 'system'>('companion');
 
   const handleExportBackup = () => {
     try {
@@ -271,8 +273,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
 
+          {/* Tab Bar */}
+          <div className="px-6 pt-3 pb-2 bg-[#070b16] border-b border-blue-900/20 flex gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('companion')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-medium tracking-wide transition-all cursor-pointer ${
+                activeTab === 'companion'
+                  ? 'bg-blue-600/25 border border-blue-500/40 text-blue-100'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              Companion
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('system')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-medium tracking-wide transition-all cursor-pointer ${
+                activeTab === 'system'
+                  ? 'bg-blue-600/25 border border-blue-500/40 text-blue-100'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              System & Intelligence
+            </button>
+          </div>
+
           {/* Form Content */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            {activeTab === 'system' ? (
+              <SystemStatusPanel />
+            ) : (
+            <>
             {/* 1. Name Setting */}
             <div className="space-y-2">
               <label className="text-xs font-medium text-blue-200 uppercase tracking-wider flex items-center gap-1.5">
@@ -794,6 +826,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
+            </>
+            )}
           </div>
 
           {/* Modal Footer */}

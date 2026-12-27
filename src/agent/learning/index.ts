@@ -6,7 +6,7 @@ export * from './workflowStore';
 export * from './learningService';
 export * from './workflowPlanner';
 export * from './academyContract';
-export { LearningStore, createFileStorageAdapter } from './learningStore';
+export { LearningStore } from './learningStore';
 export { LearningIntake } from './learningIntake';
 export { ConceptFormation } from './conceptFormation';
 export { KnowledgeIntegration } from './knowledgeIntegration';

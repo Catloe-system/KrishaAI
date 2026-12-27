@@ -90,7 +90,6 @@ export class SkillEngine {
   readonly store: SkillStore;
   private readonly semantic?: SemanticIntelligence;
   private readonly knowledgeGraph?: KnowledgeGraphFacade;
-  private readonly memory?: MemoryService;
   private readonly permissions?: PermissionManager;
   private readonly taskResolver?: (taskId: string) => AgentTask | undefined;
   private readonly recordedTasks = new Set<string>();
@@ -102,7 +101,6 @@ export class SkillEngine {
     this.store = new SkillStore(options.storage ?? localStorageAdapter);
     this.semantic = options.semantic;
     this.knowledgeGraph = options.knowledgeGraph;
-    this.memory = options.memory;
     this.permissions = options.permissions;
     this.taskResolver = options.taskResolver;
   }
@@ -152,12 +150,9 @@ export class SkillEngine {
     if (task.plan.learnedFrom) return { learned: false, reason: 'workflow-reuse task — recorded by the Phase 12 layer' };
     if (task.status !== 'completed') return { learned: false, reason: `task ${task.status} — skills come only from completed work` };
 
-    // Genuine-success gate: the Intelligence Loop's honest verdict wins; tasks
-    // without one fall back to a strict all-steps-verified check.
-    const verified = task.verification
-      ? task.verification.outcome === 'pass'
-      : (task.plan.steps ?? []).every((s) => s.status === 'completed' || s.status === 'skipped') &&
-        (task.plan.steps ?? []).some((s) => s.status === 'completed');
+    const verified = task.verification?.outcome === 'pass' &&
+      task.verification.evidence?.kind === 'independent' &&
+      task.verification.evidence.effect === 'state_changing';
     if (!verified) {
       return { learned: false, reason: `not a genuinely verified success (verification: ${task.verification?.outcome ?? 'absent'})` };
     }
@@ -219,7 +214,6 @@ export class SkillEngine {
       existing.updatedAt = Date.now();
       this.store.upsert(existing);
       this.mirrorToGraph(existing);
-      this.mirrorToMemory(existing);
       this.events.emit({
         name: 'SKILL_UPDATED',
         payload: { skillId: existing.id, version: existing.version, reason: 'verified improvement' },
@@ -290,7 +284,6 @@ export class SkillEngine {
       timestamp: Date.now(),
     });
     this.mirrorToGraph(skill);
-    this.mirrorToMemory(skill);
     return { learned: true, skillId: skill.id, version: skill.version, reason: 'new validated skill' };
   }
 
@@ -559,7 +552,7 @@ export class SkillEngine {
   private extractSkillSteps(plan: AgentPlan): SkillStep[] {
     return plan.steps
       .filter((s) => s.status === 'completed')
-      .filter((s) => s.toolName !== 'system.note')
+      .filter((s) => s.toolName !== 'system.note' && s.toolName !== 'chat.report')
       .map((s, index) => {
         const step = toWorkflowStep(s, index + 1) as SkillStep;
         step.description = (s.description ?? s.toolName).slice(0, 120);
@@ -569,13 +562,11 @@ export class SkillEngine {
 
   private outcomeOf(task: AgentTask): OutcomeKind {
     if (task.verification) {
-      if (task.verification.outcome === 'pass') return 'verified_success';
+      if (task.verification.outcome === 'pass' && task.verification.evidence?.kind === 'independent') return 'verified_success';
       if (task.verification.outcome === 'fail') return 'verified_failure';
       return task.status === 'completed' ? 'unverified_success' : 'unverified_failure';
     }
-    // No recorded verification — mirror the Phase 12 honest classification.
-    const anyUncertain = (task.plan?.steps ?? []).some((s) => s.status === 'uncertain');
-    if (task.status === 'completed') return anyUncertain ? 'unverified_success' : 'verified_success';
+    if (task.status === 'completed') return 'unverified_success';
     return task.status === 'cancelled' ? 'unverified_failure' : 'verified_failure';
   }
 
@@ -670,23 +661,6 @@ export class SkillEngine {
       }
     } catch {
       // the graph must never break skill learning
-    }
-  }
-
-  /** Memory mirror: compact record only (MemoryService merges duplicates). */
-  private mirrorToMemory(skill: LearnedSkill): void {
-    if (!this.memory) return;
-    try {
-      this.memory.remember(`Skill: ${skill.name}`, {
-        category: 'workflow',
-        source: 'workflow_learning',
-        importance: 0.6,
-        confidence: skill.reliability,
-        tags: ['learned-skill', 'skill'],
-        metadata: { skillId: skill.id, version: skill.version, steps: skill.steps.length, kind: 'learned_skill' },
-      });
-    } catch {
-      // memory must never break learning
     }
   }
 

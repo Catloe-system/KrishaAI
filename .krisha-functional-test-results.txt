@@ -1,0 +1,251 @@
+
+> react-example@0.0.0 test:repairs
+> tsx scripts/run-functional-repairs.ts
+
+
+=== unit: test-memory-repair.ts ===
+Memory repair: 3 restart runs, future schema, history separation and correction passed.
+
+=== unit: test-chat-availability.ts ===
+Chat generation: success and simulated provider exhaustion passed.
+
+=== unit: test-screen-routing.ts ===
+Screen routing: simulated provider selection and unreadable local result passed.
+
+=== integration: test-tool-outcomes.ts ===
+Tool outcome events matched successful and failed executions.
+
+=== integration: test-outcome-truth.ts ===
+Outcome truth: 5 passed, 0 failed (simulated)
+[episode] episodeLogger undefined — task not logged task_1798181395117_0pxj9q uncertain
+[episode] episodeLogger undefined — task not logged task_1798181395140_ix0mu0 uncertain
+[episode] episodeLogger undefined — task not logged task_1798181395143_ju36ex completed
+[episode] episodeLogger undefined — task not logged task_1798181395144_8tdby8 completed
+[episode] episodeLogger undefined — task not logged task_1798181395147_ay4bp1 uncertain
+
+=== integration: test-planner-coverage.ts ===
+Look at my screen and tell me what you see. [ 'screen.observe', 'chat.report' ] 
+In Notepad, type the exact requested sentence. Do not perform any other action. [ 'computer.achieve' ] 
+Open YouTube, search for the requested item, and play it. [ 'computer.achieve' ] 
+Unavailable required tool blocked the entire plan before execution.
+[episode] episodeLogger undefined — task not logged task_1798181400292_huq38m
+
+=== integration: test-goal-planner-integration.ts ===
+Goal planner integration: 2 passed, 0 failed
+[episode] episodeLogger undefined — task not logged task_1798181405752_5veix6 completed
+[episode] episodeLogger undefined — task not logged task_1798181405900_1g0f2q failed
+
+=== integration: test-project-briefing.ts ===
+Project briefing integration passed
+[episode] episodeLogger undefined — task not logged task_1798181412418_eewhax completed
+
+=== unit: test-learning-verification.ts ===
+
+=== SECTION 1: Natural-Language Intake Classification ===
+
+  ✓ New fact → has candidate
+  ✓ New fact → type is new_knowledge or procedure
+  ✓ Correction source → has candidate
+  ✓ Correction → type is correction or skill_change
+  ✓ Question → no learning candidates
+  ✓ Hypothetical → not treated as high-confidence fact
+  ✓ Negation → no fact extraction or tagged temporary
+  ✓ Past event → temporary or skipped
+  ✓ Emotional statement → temporary or skipped
+  ✓ Temporary info → temporary or skipped
+  ✓ Ambiguous → skipped (acceptable)
+  ✓ REGRESSION "My cat died." → 0 candidates (too short / noise)
+
+=== SECTION 2: Resource Efficiency ===
+
+  ✓ attach() returns a function
+  ✓ Duplicate rapid events do not throw
+  ✓ cancelPending() method exists
+  ✓ cancelPending() does not throw
+  ✓ detach() removes all listeners
+
+=== SECTION 3: buildReasoningContext Interface ===
+
+  ✓ buildReasoningContext returns object
+  ✓ result.formatted is a string
+  ✓ result.formatted does not exceed 3000 chars
+  ✓ Empty store → empty or minimal context
+
+════════════════════════════════════════════════════════
+  PASSED: 21   FAILED: 0
+════════════════════════════════════════════════════════
+
+
+=== integration: test-learning-regression.ts ===
+Learning regression: evidence gate, promotion and demotion passed.
+
+=== integration: test-learning-mechanism.ts ===
+
+Test 1 — New Knowledge Acquisition
+  ✓ acquired 1 new concept
+  ✓ retrieved Python concept
+  ✓ concept label is Python (got "Python")
+  ✓ confidence >= 0.6
+
+Test 2 — Existing Knowledge Integration
+  ✓ first pass creates TypeScript concept
+  ✓ second pass integrates into existing concept instead of duplicating
+  ✓ only 1 TypeScript concept exists in store
+  ✓ concept version incremented
+  ✓ provenance preserved from both sources
+
+Test 3 — Contradictory Information
+  ✓ contradiction detected and flagged
+  ✓ original Python concept preserved
+  ✓ original definition NOT silently overwritten
+  ✓ unresolved contradiction attached to concept
+
+Test 4 — Learning Persistence Across Restart
+  ✓ Docker concept survived restart
+  ✓ persisted definition intact
+
+Test 5 — Actual Agent Core Application (End-to-End)
+  ✓ taught KrixProtocol via Academy
+  ✓ AgentCore task completed
+  ✓ AgentCore attached learned KrixProtocol knowledge to task.learnedContext
+  ✓ Tool execution received learnedContext inside ToolContext
+
+Test 6 — Mistake Correction
+  ✓ correction record created
+  ✓ near-identical correction deduplicated
+  ✓ correction retrieved in later relevant context
+
+Test 7 — Skill Acquisition Evidence Gate
+  ✓ new skill starts unverified
+  ✓ 1 evidence keeps skill unverified
+  ✓ 2 practical evidences promote to tested
+  ✓ 4 diverse practical evidences promote to proficient (not expert)
+
+Test 8 — Learning-to-Learn
+  ✓ best strategy identified as guided_examples (got guided_examples)
+  ✓ repeatedly difficult concept flagged for revision
+
+Test 9 — Duplicate Prevention
+  ✓ identical candidate enqueued only once
+  ✓ only 1 Redis concept created
+
+Test 10 — Resource Limits & Cancellation
+  ✓ queue size capped at maxQueueSize=3
+  ✓ cancelPending clears all queued items
+  ✓ queue empty after cancellation
+
+Test 11 — Academy Integration Contract
+  ✓ guided session completed
+  ✓ guided session acquired DAG concept
+  ✓ queryKnowledge returned DAG concept
+  ✓ explainKnowledgeGap surfaced missing prerequisite
+
+Test 12 — Environmental Failure Distinction & Context Formatter
+  ✓ network timeout classified as environmental
+  ✓ environmental failure does not falsely create negative lesson
+  ✓ empty learning context returns empty string
+
+Test 13 — Junk concept rejection
+  ✓ "If there is..." rejected as junk
+  ✓ no concepts leaked from the hypothetical
+  ✓ sentence-fragment label rejected
+  ✓ legitimate fact still acquired
+  ✓ server port concept stored
+
+Test 15 — Lessons only from verified episodes and corrections
+  ✓ failed task produces no lesson
+  ✓ verified success produces a lesson
+
+Learning Mechanism test results: 47 passed, 0 failed
+
+=== unit: test-knowledge-graph.ts ===
+[episode] episodeLogger undefined — task not logged task_1798181427471_nbcnj1 completed
+Knowledge Graph v1
+
+1. Node operations
+2. Edge operations
+3. Queries
+4. Persistence
+5. Size limits + pruning
+6. Knowledge Indexer
+7. Context Engine integration
+8. Performance
+
+Knowledge Graph v1: 96 passed, 0 failed
+
+=== Functional repair summary ===
+[
+  {
+    "suite": "test-memory-repair.ts",
+    "kind": "unit",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-chat-availability.ts",
+    "kind": "unit",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-screen-routing.ts",
+    "kind": "unit",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-tool-outcomes.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-outcome-truth.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-planner-coverage.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-goal-planner-integration.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-project-briefing.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-learning-verification.ts",
+    "kind": "unit",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-learning-regression.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-learning-mechanism.ts",
+    "kind": "integration",
+    "passed": true,
+    "exit": 0
+  },
+  {
+    "suite": "test-knowledge-graph.ts",
+    "kind": "unit",
+    "passed": true,
+    "exit": 0
+  }
+]
+Real desktop acceptance and security acceptance were not run.

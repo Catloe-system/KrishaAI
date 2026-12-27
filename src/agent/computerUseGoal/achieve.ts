@@ -28,11 +28,20 @@ import type {
 import { runGoal } from './goalRunner';
 import { createVisionDecider, type VisionCall } from './visionDecider';
 import { calculatorRecipe } from './calculatorRecipe';
+import { chromeRecipe } from './chromeRecipe';
 import { openAppRecipe } from './openAppRecipe';
+import { whatsappWebRecipe } from './whatsappWebRecipe';
+import { youtubePlayRecipe } from './youtubeRecipe';
 import type { DriverCapabilities, RecipePlan } from './computerUseTypes';
 
 /** Order matters: the more specific recipe first. */
-export const DEFAULT_RECIPES: Recipe[] = [calculatorRecipe, openAppRecipe];
+export const DEFAULT_RECIPES: Recipe[] = [
+  calculatorRecipe,
+  youtubePlayRecipe,
+  whatsappWebRecipe,
+  chromeRecipe,
+  openAppRecipe,
+];
 
 export function matchRecipe(goal: string, caps: DriverCapabilities, recipes: Recipe[] = DEFAULT_RECIPES): RecipePlan | null {
   for (const r of recipes) {

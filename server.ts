@@ -4,6 +4,7 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Modality } from "@google/genai";
 import dotenv from "dotenv";
+import { extractionResponse } from './src/agent/memory/memoryTypes';
 // E5 M1 — server-side safety foundation: persistent emergency stop, protected
 // storage, server-side permission enforcement, audit, recovery pipe. All
 // initialization inside is SYNCHRONOUS and completes at import time, before
@@ -40,6 +41,7 @@ import {
   ModelRouter,
   RequestCoalescer,
 } from "./src/agent/routing";
+import { generateChatOrUnavailable, CHAT_UNAVAILABLE } from './src/agent/routing/chatAvailability';
 import { createFileEpisodeSink } from "./src/server/episodeLogFile";
 import {
   EpisodeLogger,
@@ -47,7 +49,8 @@ import {
   type ImplicitFeedbackKind,
   type VerifierDomain,
 } from "./src/agent/learning/episodeLog";
-import { LearningStore, createFileStorageAdapter } from "./src/agent/learning/learningStore";
+import { LearningStore } from "./src/agent/learning/learningStore";
+import { createFileStorageAdapter } from "./src/agent/learning/learningFileAdapter";
 import {
   ReflectiveConsolidator,
   type ConsolidationReport,
@@ -742,6 +745,7 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   "/api/runtime/resources": { stopBlock: false, rate: { group: "runtime-status", limit: 60, windowMs: 60_000 } },
   "/api/connectors/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
   "/api/voice/bridge/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
+  "/api/intelligence/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
 };
 
 app.use((req, res, next) => {
@@ -858,6 +862,111 @@ app.get("/api/connectors/status", async (req, res) => {
     cloudWorkerEnabled: cfg.cloudWorkerEnabled,
   });
   return res.json({ ok: true, ...snapshot });
+});
+
+// Unified read-only intelligence status endpoint — aggregates real live state
+// across runtime config, resources, routing telemetry, learning, connectors,
+// voice bridge, safety, security, and proactive autonomy. Zero secrets, zero mocks.
+app.get("/api/intelligence/status", async (req, res) => {
+  if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false, error: "loopback only" });
+  const cfg = resolveRuntimeConfig();
+  let voiceBridge: Record<string, unknown> = {
+    enabled: false,
+    reachable: false,
+    baseUrl: cfg.localVoiceBridge.baseUrl,
+    loopbackValid: cfg.localVoiceBridge.loopbackValid,
+    reason: cfg.localVoiceBridge.validationError ?? "disabled_by_config",
+  };
+  let bridgeReachable: boolean | null = null;
+  let bridgeError: string | undefined;
+  if (cfg.localVoiceBridge.enabled) {
+    const health = await probeVoiceBridge(cfg.localVoiceBridge.baseUrl, { timeoutMs: 1200 });
+    bridgeReachable = health.reachable;
+    bridgeError = health.error;
+    voiceBridge = { enabled: true, ...health };
+  }
+  const connectors = buildConnectorStatusSnapshot({
+    geminiConfigured: cfg.geminiConfigured,
+    googleMapsConfigured: cfg.googleMapsConfigured,
+    ollamaConfigured: cfg.ollamaConfigured,
+    localVoiceBridgeEnabled: cfg.localVoiceBridge.enabled,
+    localVoiceBridgeReachable: bridgeReachable,
+    localVoiceBridgeError: bridgeError,
+    additionalSpendingLimitInr: cfg.additionalSpendingLimitInr,
+    cloudWorkerEnabled: cfg.cloudWorkerEnabled,
+  });
+  let episodeCount = 0;
+  try {
+    episodeCount = episodeLogSink.readLines().length;
+  } catch {
+    episodeCount = 0;
+  }
+  let integrity: unknown = null;
+  try {
+    integrity = lastIntegrityReport();
+  } catch {
+    integrity = null;
+  }
+  let procStatus: unknown = null;
+  try {
+    procStatus = processMonitor.status();
+  } catch {
+    procStatus = null;
+  }
+  let malwareHealth: unknown = null;
+  try {
+    malwareHealth = malwareEngine.health();
+  } catch {
+    malwareHealth = null;
+  }
+  let initiationStatus: unknown = null;
+  try {
+    initiationStatus = initiationManager.getStatus();
+  } catch {
+    initiationStatus = null;
+  }
+  let reminderRunning = false;
+  try {
+    reminderRunning = reminderScheduler.isRunning();
+  } catch {
+    reminderRunning = false;
+  }
+  return res.json({
+    ok: true,
+    sampledAt: Date.now(),
+    runtime: {
+      pid: process.pid,
+      uptimeMs: Date.now() - SERVER_STARTED_AT,
+      config: redactRuntimeConfigSummary(cfg),
+      resources: sampleHostResources(cfg),
+    },
+    routing: getPerformanceTelemetry().snapshot(),
+    learning: {
+      episodeCount,
+      conceptCount: serverLearningStore.getAllConcepts().length,
+      skillCount: serverLearningStore.getAllSkills().length,
+      revisionCount: serverLearningStore.getAllRevisions().length,
+      strategyCount: serverLearningStore.getAllStrategies().length,
+      lastConsolidationReport,
+    },
+    voiceBridge,
+    connectors,
+    safety: {
+      stop: stopSnapshot(),
+      auditDegraded: Boolean(auditDegraded),
+      integrity,
+    },
+    security: {
+      processMonitor: procStatus,
+      malwareEngine: malwareHealth,
+      activeIncidents: incidentStore.activeCount(),
+      archivedIncidents: incidentStore.archivedCount(),
+    },
+    autonomy: {
+      initiation: initiationStatus,
+      reminderSchedulerRunning: reminderRunning,
+    },
+  });
 });
 
 // Durable episode log — append-only, loopback-only, behind the safety gate.
@@ -2352,13 +2461,15 @@ app.post("/api/chat", async (req, res) => {
       }
     }
     if (!reply) {
-      const fallbackChat = await generateContentWithFallback(ai, {
+      const generated = await generateChatOrUnavailable(() => generateContentWithFallback(ai, {
         contents,
         systemInstruction,
-        temperature: 0.9,
-        topP: 0.95,
+        temperature: chatComplexity.tier === 'TRIVIAL' ? 0.9 : 0.3,
+        topP: chatComplexity.tier === 'TRIVIAL' ? 0.95 : 0.85,
         models: chatRoute.orderedModels.filter((model) => model !== LOCAL_MODEL_ID),
-      });
+      }));
+      if (generated.ok === false) return res.status(503).json(generated.response);
+      const fallbackChat = generated.value;
       reply = fallbackChat.text;
       usedChatModel = fallbackChat.usedModel;
     }
@@ -2432,40 +2543,8 @@ app.post("/api/chat", async (req, res) => {
         fromClient: resolvedIdentity.fromClient,
       },
     });
-  } catch (error: any) {
-    // Seamless fallback to companion generator if all Gemini API models are temporarily exhausted
-    const lastUserMessage = (messages && messages.length > 0)
-      ? messages[messages.length - 1]?.content || ""
-      : "";
-
-    const fallbackResult = generateCompanionFallbackReply(
-      lastUserMessage,
-      userName,
-      memories,
-      userLocation,
-      locationError,
-      languagePreference
-    );
-    const serverWebAction = extractServerWebAction(lastUserMessage);
-    // Step 1 (additive): the SAME persistent identity metadata survives the
-    // local in-character fallback — provider switching never replaces Krix.
-    const fallbackIdentity = resolveRequestIdentity(identity);
-    return res.json({
-      ...fallbackResult,
-      webAction: serverWebAction || undefined,
-      // Phase 17: routing metadata survives the local fallback (additive).
-      route: {
-        complexity: chatClassifier.classify(lastUserMessage).tier,
-        preferred: modelRouter.route({ text: lastUserMessage }).model,
-        used: "local-fallback",
-        reason: "all models exhausted — in-character local fallback",
-      },
-      identityServed: {
-        identityId: fallbackIdentity.identity.identityId,
-        version: fallbackIdentity.identity.version,
-        fromClient: fallbackIdentity.fromClient,
-      },
-    });
+  } catch {
+    return res.status(500).json({ code: 'CHAT_UNAVAILABLE', reply: 'The chat service could not complete the request.' });
   }
 });
 
@@ -2968,7 +3047,7 @@ app.post("/api/memory/extract", async (req, res) => {
 
     // If cooldown is active or message is short, return heuristic facts without hitting API
     if (Date.now() < memoryExtractCooldownUntil || safeUserMessage.length < 15) {
-      return res.json({ newMemories: filteredHeuristics });
+      return res.json(extractionResponse(filteredHeuristics));
     }
 
     const ai = getGenAI();
@@ -3004,11 +3083,11 @@ Return ONLY a JSON array of concise string facts. Example: ["Works as a software
 
       // Combine AI memories with any heuristic facts
       const combined = Array.from(new Set([...filteredHeuristics, ...newMemories]));
-      return res.json({ newMemories: combined });
+      return res.json(extractionResponse(combined));
     } catch {
       // Back off for 2 minutes on exhaustion and return instant heuristic facts
       memoryExtractCooldownUntil = Date.now() + 120000;
-      return res.json({ newMemories: filteredHeuristics });
+      return res.json(extractionResponse(filteredHeuristics));
     }
   } catch (error: any) {
     return res.json({ newMemories: [] });

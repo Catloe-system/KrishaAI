@@ -145,6 +145,7 @@ export class LongRunManager {
         this.writeCheckpoint(session, cp);
       }),
       this.bus.on('TASK_COMPLETED', (e) => this.onTerminal(e.taskId, 'COMPLETED')),
+      this.bus.on('TASK_UNCERTAIN', (e) => this.onTerminal(e.taskId, 'FAILED', 'Goal verification was inconclusive')),
       this.bus.on('TASK_FAILED', (e) => this.onTerminal(e.taskId, 'FAILED', (e.payload as { reason?: string })?.reason)),
       this.bus.on('TASK_CANCELLED', (e) => this.onCancelled(e.taskId)),
       // Registry TOOL_* events carry taskId inside the payload (not the root).

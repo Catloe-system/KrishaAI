@@ -120,10 +120,10 @@ export class KnowledgeIndexer {
   indexTaskCompletion(task: {
     goal?: { description?: string };
     summary?: string;
-    verification?: { outcome?: string } | null;
+    verification?: { outcome?: string; evidence?: { kind?: string } } | null;
     plan?: { steps?: Array<{ toolName?: string; status?: string; description?: string }> };
   }): ExtractionPlan {
-    if (task?.verification?.outcome !== 'pass') return { nodes: [], edges: [] };
+    if (task?.verification?.outcome !== 'pass' || task.verification.evidence?.kind !== 'independent') return { nodes: [], edges: [] };
     const plan: ExtractionPlan = { nodes: [], edges: [] };
     const goal = task?.goal?.description ? clampLabel(task.goal.description, this.graph.limits.maxLabelChars) : '';
     if (!goal) return plan;
@@ -137,7 +137,7 @@ export class KnowledgeIndexer {
     const tools = Array.from(
       new Set(
         (task.plan?.steps ?? [])
-          .filter((s) => s.status === 'completed' && s.toolName)
+          .filter((s) => s.status === 'completed' && s.toolName && s.toolName !== 'system.note' && s.toolName !== 'chat.report')
           .map((s) => String(s.toolName))
       )
     ).slice(0, 4);

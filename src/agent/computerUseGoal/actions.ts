@@ -91,7 +91,19 @@ export function sanitizeAction(raw: unknown, obs: Observation, limits: Pick<Limi
       if (typeof p === 'string') return { ok: false, error: `click: ${p}` };
       const button = a.button === undefined ? 'left' : a.button;
       if (button !== 'left' && button !== 'right' && button !== 'middle') return { ok: false, error: 'click: button must be left, right or middle' };
-      return { ok: true, action: { type: 'click', ...p, button, double: a.double === true } };
+      const action: Action = { type: 'click', ...p, button, double: a.double === true };
+      if (typeof a.text === 'string' && a.text.trim().length > 0 && a.text.length <= 120 && !CONTROL_RE.test(a.text)) {
+        action.text = a.text.trim();
+      }
+      return { ok: true, action };
+    }
+    case 'click_text': {
+      if (typeof a.text !== 'string' || !a.text.trim() || a.text.length > 120 || CONTROL_RE.test(a.text)) {
+        return { ok: false, error: 'click_text: text must be a short non-empty string' };
+      }
+      const button = a.button === undefined ? 'left' : a.button;
+      if (button !== 'left' && button !== 'right' && button !== 'middle') return { ok: false, error: 'click_text: button must be left, right or middle' };
+      return { ok: true, action: { type: 'click_text', text: a.text.trim(), button, double: a.double === true } };
     }
     case 'move': {
       const p = checkPoint(obs, a.x, a.y);
@@ -143,7 +155,8 @@ export function sanitizeAction(raw: unknown, obs: Observation, limits: Pick<Limi
 
 export function describeAction(a: Action): string {
   switch (a.type) {
-    case 'click': return `${a.double ? 'double-click' : a.button === 'right' ? 'right-click' : 'click'} (${a.x}, ${a.y})`;
+    case 'click': return `${a.double ? 'double-click' : a.button === 'right' ? 'right-click' : 'click'} (${a.x}, ${a.y})${a.text ? ` "${a.text}"` : ''}`;
+    case 'click_text': return `${a.double ? 'double-click' : a.button === 'right' ? 'right-click' : 'click'} "${a.text}"`;
     case 'move': return `move to (${a.x}, ${a.y})`;
     case 'type': return `type "${a.text.length > 40 ? a.text.slice(0, 40) + '…' : a.text}"`;
     case 'key': return `press ${a.keys}`;

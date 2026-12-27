@@ -47,6 +47,33 @@ export interface MemoryRecord {
   metadata?: Record<string, unknown> & Partial<WorkflowMetadata>;
 }
 
+export interface ExtractedMemoryCandidate {
+  content: string;
+  category: 'semantic' | 'preference' | 'long_term';
+  source: 'conversation_extract';
+  confirmation: 'unconfirmed';
+}
+
+export function extractionResponse(facts: string[]) {
+  return {
+    newMemories: facts,
+    candidates: facts.map(content => ({
+      content, category: 'semantic' as const, source: 'conversation_extract' as const,
+      confirmation: 'unconfirmed' as const,
+    })),
+  };
+}
+
+/** User-facing memory excludes task history, learned procedures and defaults. */
+export function isUserMemory(record: MemoryRecord): boolean {
+  return record.valid && record.category !== 'episodic' && record.category !== 'workflow' &&
+    record.source !== 'agent_task' && record.source !== 'workflow_learning' && record.source !== 'system_seed';
+}
+
+export function formatMemoryEvidence(record: MemoryRecord): string {
+  return `[${record.category}; source=${record.source}; confidence=${record.confidence.toFixed(2)}] ${record.content}`;
+}
+
 /** Serialized store envelope with lightweight schema versioning. */
 export interface MemoryStoreSchema {
   schemaVersion: number;

@@ -17,3 +17,4 @@ export { detectAmbiguity, clarificationReason } from './clarification';
 export type { ClarificationRequest } from './clarification';
 export { PlanEngine } from './planEngine';
 export type { PlanEngineOptions, AttachPlanResult } from './planEngine';
+export { IntentAwarePlanner } from './intentPlanner';

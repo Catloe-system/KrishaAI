@@ -11,6 +11,7 @@ import {
   MEMORY_STORAGE_KEY,
   LEGACY_MEMORY_KEY,
   MAX_MEMORY_RECORDS,
+  isUserMemory,
 } from './memoryTypes';
 import type { StorageAdapter } from '../taskState';
 import { MemoryStorage } from '../taskState';
@@ -107,6 +108,8 @@ function migrateLegacyStrings(strings: unknown, now: number): MemoryRecord[] {
 export class MemoryStore {
   private storage: StorageAdapter;
   records: MemoryRecord[] = [];
+  /** Preserve an unreadable or newer payload until a supported migration exists. */
+  writeBlockedReason: string | undefined;
 
   constructor(storage: StorageAdapter = new MemoryStorage()) {
     this.storage = storage;
@@ -115,6 +118,7 @@ export class MemoryStore {
 
   /** Load with validation, migration, and corruption recovery. Never throws. */
   load(): void {
+    this.writeBlockedReason = undefined;
     const now = Date.now();
     let loaded: MemoryRecord[] = [];
     let sawCorruptV2 = false;
@@ -128,23 +132,29 @@ export class MemoryStore {
           loaded = parsed.map((r) => repairRecord(r as Partial<MemoryRecord>)).filter((r): r is MemoryRecord => !!r);
           sawCorruptV2 = true;
         } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.records)) {
-          if ((parsed.schemaVersion as number) <= MEMORY_SCHEMA_VERSION) {
+          if (typeof parsed.schemaVersion === 'number' && Number.isInteger(parsed.schemaVersion) &&
+              parsed.schemaVersion > 0 && parsed.schemaVersion <= MEMORY_SCHEMA_VERSION) {
             loaded = parsed.records
               .map((r) => (isValidRecord(r) ? r : repairRecord(r)))
               .filter((r): r is MemoryRecord => !!r);
           } else {
-            // Future schema — do not destroy it, but start clean for this app version.
-            sawCorruptV2 = true;
+            this.writeBlockedReason = 'Memory schema is unsupported. The stored payload has been preserved.';
+            this.records = [];
+            return;
           }
         } else {
-          sawCorruptV2 = true;
+          this.writeBlockedReason = 'Memory payload has an unsupported format. The stored payload has been preserved.';
+          this.records = [];
+          return;
         }
       } catch {
-        sawCorruptV2 = true;
+        this.writeBlockedReason = 'Memory payload could not be read. The stored payload has been preserved.';
+        this.records = [];
+        return;
       }
     }
 
-    if (loaded.length === 0) {
+    if (loaded.length === 0 && !raw) {
       const legacyRaw = this.storage.getItem(LEGACY_MEMORY_KEY);
       if (legacyRaw) {
         try {
@@ -158,7 +168,7 @@ export class MemoryStore {
       }
     }
 
-    if (loaded.length === 0 && !sawCorruptV2 && !this.storage.getItem(LEGACY_MEMORY_KEY)) {
+    if (loaded.length === 0 && !raw && !sawCorruptV2 && !this.storage.getItem(LEGACY_MEMORY_KEY)) {
       loaded = seedRecords(now);
     }
 
@@ -174,6 +184,7 @@ export class MemoryStore {
   }
 
   persist(): void {
+    if (this.writeBlockedReason) return;
     // Enforce the cap: invalid + short_term + oldest records go first.
     if (this.records.length > MAX_MEMORY_RECORDS) {
       const rank = (r: MemoryRecord): number => {
@@ -205,13 +216,14 @@ export class MemoryStore {
   /** Strings in the order the existing Memory UI displays them. */
   displayStrings(): string[] {
     return this.records
-      .filter((r) => r.valid)
+      .filter(isUserMemory)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 200)
       .map((r) => r.content);
   }
 
   clear(): void {
+    if (this.writeBlockedReason) throw new Error(this.writeBlockedReason);
     this.records = [];
     this.storage.removeItem(MEMORY_STORAGE_KEY);
     this.storage.removeItem(LEGACY_MEMORY_KEY);

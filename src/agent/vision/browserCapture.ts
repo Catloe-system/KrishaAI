@@ -17,6 +17,8 @@ import type { ActiveWindowInfo, CapturedFrame, CaptureSource } from './visionTyp
 import { ObserverError } from './visionTypes';
 
 const ANALYSIS_WIDTH = 240; // local analysis + signatures run at this scale
+export const READ_ANALYSIS_WIDTH = 960;
+const READ_ENCODE_MAX_WIDTH = 1600;
 const ENCODE_MAX_WIDTH = 768; // JPEG sent to cloud analysis (only on explicit request)
 const ENCODE_QUALITY = 0.6;
 
@@ -95,7 +97,7 @@ export class BrowserCaptureSource implements CaptureSource {
   }
 
   /** Build one frame from a stream that is already running. */
-  private async frameFrom(stream: MediaStream): Promise<CapturedFrame> {
+  private async frameFrom(stream: MediaStream, reading = false): Promise<CapturedFrame> {
     const video = await this.ensureVideo(stream);
 
     const track = stream.getVideoTracks()[0];
@@ -108,8 +110,9 @@ export class BrowserCaptureSource implements CaptureSource {
 
     const analysisCanvas = this.analysisCanvas ?? document.createElement('canvas');
     this.analysisCanvas = analysisCanvas;
-    analysisCanvas.width = ANALYSIS_WIDTH;
-    analysisCanvas.height = Math.max(1, Math.round((srcHeight / srcWidth) * ANALYSIS_WIDTH));
+    const analysisWidth = reading ? READ_ANALYSIS_WIDTH : ANALYSIS_WIDTH;
+    analysisCanvas.width = analysisWidth;
+    analysisCanvas.height = Math.max(1, Math.round((srcHeight / srcWidth) * analysisWidth));
     const actx = this.analysisCtx ?? analysisCanvas.getContext('2d', { willReadFrequently: true });
     this.analysisCtx = actx;
     if (!actx) throw new ObserverError('capture_failed', 'Canvas 2D context unavailable');
@@ -118,7 +121,7 @@ export class BrowserCaptureSource implements CaptureSource {
 
     // Encoded JPEG for cloud analysis (downscaled, quality 0.6) — stays local
     // unless a task explicitly requests cloud analysis.
-    const encodeScale = Math.min(1, ENCODE_MAX_WIDTH / srcWidth);
+    const encodeScale = Math.min(1, (reading ? READ_ENCODE_MAX_WIDTH : ENCODE_MAX_WIDTH) / srcWidth);
     const encodeCanvas = document.createElement('canvas');
     encodeCanvas.width = Math.max(1, Math.round(srcWidth * encodeScale));
     encodeCanvas.height = Math.max(1, Math.round(srcHeight * encodeScale));
@@ -137,6 +140,12 @@ export class BrowserCaptureSource implements CaptureSource {
   async capture(): Promise<CapturedFrame> {
     const stream = await this.ensureStream();
     return await this.frameFrom(stream);
+  }
+
+  /** Explicit reading capture. The watcher continues to use captureAnalysis(). */
+  async captureForReading(): Promise<CapturedFrame> {
+    const stream = await this.ensureStream();
+    return this.frameFrom(stream, true);
   }
 
   /**

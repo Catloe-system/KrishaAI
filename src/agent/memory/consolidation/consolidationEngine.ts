@@ -71,7 +71,7 @@ export interface ConsolidationEngineDeps {
     goal?: { description?: string };
     summary?: string;
     /** Intelligence Loop v1 — goal-level verification gates learning. */
-    verification?: { outcome?: 'pass' | 'uncertain' | 'fail' };
+    verification?: { outcome?: 'pass' | 'partial' | 'uncertain' | 'fail' };
   } | undefined;
   now?: () => number;
   limits?: Partial<ConsolidationLimits>;

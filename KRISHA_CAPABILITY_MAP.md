@@ -1,5 +1,48 @@
 # KRISHA Capability Map
 
+## Functional repair scope — 2026-12-25
+
+Goal-evidence gates, memory separation, planner blockers and learning regression monitoring have synthetic coverage. Screen provider routing is covered with simulated frames. Live Windows interaction and readable screen acceptance remain unverified.
+
+See [the repair report](KRISHA_REPAIR_COMPLETION_REPORT.md) for the finding matrix, test scope and remaining work. Historical entries below describe earlier passes.
+
+## Final reconciliation status — 2026-12-25
+
+At tested HEAD `3702fa439a3eb1b9140eb0fb5618befbb84c78a4`, the four previously suspected type-contract mismatches are resolved in the working tree: `ScreenElement`/`Observation.elements`/`DriverCapabilities.clickText` (`src/agent/computerUseGoal/computerUseTypes.ts`), `PlanStep`/`AgentPlan` intent metadata used by `intentPlanner.ts` (`src/agent/types.ts`), and `ModelRegistry.clearUnavailable(id?: string)` (`src/agent/routing/modelProfiles.ts`). The intent-aware planner is wired in `src/agent/bridge.ts`, and provider-adapter exports are now reachable from `src/agent/routing/index.ts`.
+
+- **B — Intelligence Foundation:** `Implemented` / `Functionally Verified` for wiring and routing-provider execution (`test-routing-providers.ts`: 103/103; `test-planning-phase16.ts`: 102/102; `test-self-diagnostics.ts`: 92/92). `test-phase3-intelligence-upgrade.ts` (11 passed, 9 failed) covers planner-hint selection, missing-information clarification, and dependency-aware replan reasoning that are **not implemented** in this checkout.
+- **E — Computer Use:** `Implemented` on the closed-loop `computer.achieve` path; `test-computer-use.ts` passes 53 checks and `test-goal-planner-integration.ts` passes 2/2 with simulated driver. `test-computeruse-phase7.ts` fails on legacy `computer.use` clause/routing expectations. Ten repair/round suites are blocked by the absent `src/server/powershellWorker.ts` module (`PowerShellWorker` is still inline in `server.ts:3872`). Live Windows desktop control remains unverified.
+- **D — Voice:** `Implemented` (code) with live read-only status probe `/api/voice/bridge/status` (`ok: true`, `enabled: false`, `disabled_by_config`). Real microphone, TTS audio, Hindi/Hinglish benchmarks and barge-in latency remain unverified.
+- **F — Project & Service Ecosystem:** Recorded project briefings pass simulated integration (`test-project-briefing.ts`) and `test-projects.ts` passes 218/218. Live `/api/intelligence/status` reported 14 connectors. Authenticated OAuth connectors remain `not_implemented`.
+- **Live runtime evidence:** Production `node dist/server.cjs` booted on isolated loopback port `39777`, `/api/health` 200, `/api/intelligence/status` `ok: true` with real runtime data, bad `Host` 403. See `RUN_REPORT.md` for exact commands, exit codes, failures and limitations.
+
+## Antigravity specification cross-reference — 2026-12-25
+
+The full owner-supplied brief is recorded in `PROJECT_SPEC.md`. The existing A–J and AT-01–AT-19 tables below remain the capability and acceptance mapping. The following identifies the main implementation areas for the brief.
+
+| Brief sections | Implementation and current evidence |
+|---|---|
+| 01–03 Mission, priorities and configuration | `PROJECT_SPEC.md`, `src/server/runtimeConfig.ts`. Live host inventory recorded in `RUN_REPORT.md`. |
+| 04–06 Audit, architecture and routing | `src/agent/bridge.ts`, `src/agent/planning/`, `src/agent/routing/`. Planner and learning integration have automated checks. Reference findings are in `RUN_REPORT.md`. |
+| 07–08 Memory and project work | `src/agent/memory/`, `src/agent/projects/`. Recorded project briefings now route through the planner and status tool. Simulated integration test passed. |
+| 09–10 Connectors and routines | `src/agent/connectors/`, `src/agent/reminders/`, `src/agent/proactive/`. External account integrations and focus acceptance remain pending. |
+| 11–12 Computer use and workflows | `src/agent/computerUseGoal/`, `src/agent/browser/`, `src/agent/skills/`. Simulated goal integration passed in the prior run. Live Windows acceptance remains pending. |
+| 13–15 Voice and presence | `src/utils/voiceSessionController.ts`, `src/server/voiceBridgeClient.ts`. Real recordings, language quality and latency remain unverified. |
+| 16–19 Visual design, avatar and sound | `DESIGN_SYSTEM.md`, `src/components/KrixAvatar3D.tsx`, `windows/krisha-chibi.ps1`. Live visual and sound acceptance remains pending. |
+| 20 Cloud and mobile | `public/manifest.webmanifest`, `public/sw.js`. Separate cloud host remains unconfigured. |
+| 21 Permissions and privacy | Existing controls retained. Security-specific assessment was outside this pass. |
+| 22–23 Resources and technology | `src/server/runtimeConfig.ts`, `DESIGN_SYSTEM.md`. Existing stack retained. Build and type checks passed. |
+| 24–26 Roadmap, acceptance and records | Existing AT matrix below and `RUN_REPORT.md`. The named 10-phase campaign file was not found in the checked repository locations. |
+| 27–29 Execution and handover | `STATUS.md`, `RUN_REPORT.md`. Work remains across live acceptance, connectors and other product capabilities. |
+
+## Checkout update — 2026-12-25
+
+At `3702fa4`, the intent-aware planner is wired into `src/agent/bridge.ts` alongside the plan engine and learning provider. The file-backed learning adapter is imported by `server.ts`, and `SystemStatusPanel` is mounted in `SettingsModal.tsx`. These are implementation observations. Live user acceptance remains unverified.
+
+Learning is **FUNCTIONALLY VERIFIED** for the two automated suites recorded in `RUN_REPORT.md`. Hierarchical planning is **IMPLEMENTED** with 13 focused checks passing after fixture updates. The full planning suite and current computer-goal workflow remain **IN DEVELOPMENT** for verification purposes. The older computer-use suite did not pass its selected checks against current routing.
+
+The historical mapping below retains the earlier handover results.
+
 Maps consolidated master-spec domains (A-J) and acceptance tests (AT-01..AT-19) to actual `Krisha-AI` files and verified status. No global completion percentage is claimed.
 
 Status legend: `Not Started` | `In Development` | `Prototype` | `Implemented` | `Functionally Verified` | `Blocked` | `Requires Authorization`.

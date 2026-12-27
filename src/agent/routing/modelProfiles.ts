@@ -79,7 +79,11 @@ export class ModelRegistry {
     this.unavailableUntil.set(id, Math.max(at, this.unavailableUntil.get(id) ?? 0) + Math.max(0, ttlMs));
   }
 
-  clearUnavailable(): void {
+  clearUnavailable(id?: string): void {
+    if (id !== undefined) {
+      this.unavailableUntil.delete(id);
+      return;
+    }
     this.unavailableUntil.clear();
   }
 

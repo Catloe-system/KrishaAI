@@ -101,6 +101,7 @@ export class ProactiveService {
     const names: AgentEvent['name'][] = [
       'TASK_STARTED',
       'TASK_COMPLETED',
+      'TASK_UNCERTAIN',
       'TASK_FAILED',
       'TASK_CANCELLED',
       'TOOL_VERIFIED',

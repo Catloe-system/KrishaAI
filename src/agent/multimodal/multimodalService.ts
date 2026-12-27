@@ -74,6 +74,7 @@ export class MultimodalService {
     });
     const end = () => this.context.endTask();
     on('TASK_COMPLETED', end);
+    on('TASK_UNCERTAIN', end);
     on('TASK_FAILED', end);
     on('TASK_CANCELLED', end);
 

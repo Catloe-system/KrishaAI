@@ -19,6 +19,10 @@ import type {
 } from './learningTypes';
 import { CONFIDENCE_THRESHOLDS } from './learningTypes';
 
+export function skillIdForWorkflow(workflowId: string): string {
+  return `skill_wf_${hashKey(workflowId)}`;
+}
+
 export interface SkillPromotionOptions {
   /** Minimum workflow confidence required for promotion (default: 0.7 = trusted). */
   minConfidence?: number;
@@ -75,6 +79,19 @@ export class SkillPromotionGate {
     if (workflow.steps.length === 0) {
       return { promoted: false, reason: 'workflow has no steps' };
     }
+    if (workflow.steps.some(step => step.toolName === 'system.note' || step.toolName === 'chat.report')) {
+      return { promoted: false, reason: 'workflow contains non-executable reporting steps' };
+    }
+    const verifiedEpisodes = new Set((options.recentEpisodes ?? [])
+      .filter(episode => episode.outcome === 'pass' && episode.verified)
+      .map(episode => episode.id));
+    if (verifiedEpisodes.size < minSuccessfulUses) {
+      return { promoted: false, reason: 'insufficient independently verified episodes' };
+    }
+    if ((options.recentEpisodes?.length ?? 0) > 0 &&
+        verifiedEpisodes.size / options.recentEpisodes!.length < 0.6) {
+      return { promoted: false, reason: 'recent verified success rate is too low' };
+    }
     if (workflow.corrections.some((c) => !c.verified)) {
       return { promoted: false, reason: 'workflow has unverified corrections' };
     }
@@ -114,8 +131,11 @@ export class SkillPromotionGate {
     }
 
     const now = Date.now();
-    const skillId = `skill_wf_${hashKey(workflow.id)}`;
+    const skillId = skillIdForWorkflow(workflow.id);
     const existing = store.getSkill(skillId);
+    if (existing && existing.masteryStatus !== 'unverified') {
+      return { promoted: false, skill: existing, reason: 'skill is already promoted' };
+    }
 
     const stepsText = workflow.steps
       .map((s) => `${s.order}. ${s.toolName}${s.capability ? ` (${s.capability})` : ''}`)

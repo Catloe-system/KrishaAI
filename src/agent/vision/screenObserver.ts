@@ -34,6 +34,7 @@ import { computeBlockSignature, compareSignatures } from './signatures';
 import { cropFrame, translateAnalysis } from './regionCrop';
 import { LocalPixelVisionProvider } from './localPixelVision';
 import { GeminiVisionProvider } from './geminiVision';
+import { LocalOcrError, type LocalOcr } from './ocrFrame';
 
 const SNAPSHOT_CACHE_LIMIT = 3;
 const SNAPSHOT_TTL_MS = 60_000;
@@ -46,7 +47,9 @@ interface SnapshotEntry {
 }
 
 export interface ScreenObserverOptions {
-  captureSource: CaptureSource;
+  captureSource: CaptureSource & { captureForReading?: () => Promise<CapturedFrame> };
+  /** Optional on-device OCR transport. No cloud transport is used by this hook. */
+  ocr?: LocalOcr;
   events?: AgentEventBus;
   permissions?: PermissionManager;
   providers?: VisionProvider[];
@@ -63,7 +66,8 @@ export interface ScreenObserverOptions {
 }
 
 export class ScreenObserver {
-  private captureSource: CaptureSource;
+  private captureSource: ScreenObserverOptions['captureSource'];
+  private ocr?: LocalOcr;
   private events: AgentEventBus | null;
   private permissions: PermissionManager | null;
   private providers: { local: VisionProvider; cloud: VisionProvider };
@@ -79,6 +83,7 @@ export class ScreenObserver {
 
   constructor(options: ScreenObserverOptions) {
     this.captureSource = options.captureSource;
+    this.ocr = options.ocr;
     this.events = options.events ?? null;
     this.permissions = options.permissions ?? null;
     this.captureTimeoutMs = options.captureTimeoutMs ?? CAPTURE_TIMEOUT_MS;
@@ -123,11 +128,14 @@ export class ScreenObserver {
 
   // ---------------------------------------------------------------- capture
 
-  private async captureFrame(): Promise<CapturedFrame> {
+  private async captureFrame(reading = false): Promise<CapturedFrame> {
     this.ensureAllowed();
     this.events?.emit({ name: 'SCREEN_OBSERVATION_STARTED', timestamp: Date.now() });
     try {
-      return await withTimeout(this.captureSource.capture(), this.captureTimeoutMs, 'timeout');
+      const frame = reading && this.captureSource.captureForReading
+        ? this.captureSource.captureForReading()
+        : this.captureSource.capture();
+      return await withTimeout(frame, this.captureTimeoutMs, 'timeout');
     } catch (err) {
       if (err instanceof ObserverError) throw err;
       const message = String((err as any)?.message || err);
@@ -146,16 +154,24 @@ export class ScreenObserver {
    * are translated back to full-screen coordinates and the change signature
    * is always computed on the full frame.
    */
-  async getCurrentState(options: { analyze?: 'auto' | 'cloud' | 'local'; question?: string; maxAgeMs?: number; region?: Bounds } = {}): Promise<ScreenState> {
+  async getCurrentState(options: { analyze?: 'auto' | 'cloud' | 'local'; question?: string; maxAgeMs?: number; region?: Bounds; skipOcr?: boolean } = {}): Promise<ScreenState> {
+    const requestedCloud = options.analyze === 'cloud';
+    const useCloud = requestedCloud && !this.offlineVision;
+    const provider = useCloud ? this.providers.cloud : this.providers.local;
     const maxAge = options.maxAgeMs ?? this.getRecommendedReuseWindow();
-    if (this.lastState && maxAge > 0 && Date.now() - this.lastState.timestamp < maxAge) {
+    const useOcr = !useCloud && Boolean(this.ocr) && !options.skipOcr;
+    const expectedProvider = useOcr ? 'local_ocr' : provider.name;
+    if (this.lastState && this.lastState.analysis.provider === expectedProvider && !options.question && !options.region &&
+        maxAge > 0 && Date.now() - this.lastState.timestamp < maxAge) {
       return this.lastState; // unchanged-screen optimization: skip recapture entirely
     }
 
-    const frame = await this.captureFrame();
+    // A cropped frame currently has no encoded image. Never OCR the full
+    // capture when the caller requested a region.
+    if (useOcr && options.region) throw new LocalOcrError('provider_unavailable', false);
+    const frame = await this.captureFrame(!useCloud && Boolean(this.ocr));
     const analysisFrame = options.region ? cropFrame(frame, options.region) : frame;
 
-    const requestedCloud = options.analyze === 'cloud';
     if (requestedCloud && this.offlineVision) {
       // Offline-vision guarantee: the request wanted the cloud provider, but
       // no image data may leave the machine. Downgrade honestly and visibly.
@@ -165,8 +181,6 @@ export class ScreenObserver {
         timestamp: Date.now(),
       });
     }
-    const useCloud = requestedCloud && !this.offlineVision;
-    const provider = useCloud ? this.providers.cloud : this.providers.local;
     if (!provider.available()) {
       throw new ObserverError('provider_unavailable', `Vision provider "${provider.name}" is unavailable`);
     }
@@ -176,8 +190,26 @@ export class ScreenObserver {
     try {
       analysis = await provider.analyze(analysisFrame, { question: options.question, activeWindow });
       if (options.region) analysis = translateAnalysis(analysis, options.region);
+      if (useOcr && this.ocr) {
+        if (!analysisFrame.dataUrl) throw new LocalOcrError('provider_unavailable', false);
+        let recognized;
+        try {
+          recognized = await this.ocr(analysisFrame, {
+            activeWindowTitle: activeWindow.available ? activeWindow.title : undefined,
+          });
+        } catch (error) {
+          if (error instanceof LocalOcrError) throw error;
+          throw new LocalOcrError('analysis_failed', true);
+        }
+        analysis = {
+          ...analysis, provider: 'local_ocr',
+          texts: [...analysis.texts, ...recognized.lines],
+          summary: `Local OCR found ${recognized.lines.length} readable line(s).`,
+        };
+      }
       this.events?.emit({ name: 'SCREEN_ANALYSIS_COMPLETED', payload: { provider: analysis.provider, confidence: analysis.confidence }, timestamp: Date.now() });
     } catch (err) {
+      if (err instanceof LocalOcrError) throw err;
       const kind = err instanceof ObserverError ? err.kind : 'analysis_failed';
       const message = err instanceof ObserverError ? err.message : String((err as any)?.message || err);
       this.events?.emit({ name: 'SCREEN_ANALYSIS_FAILED', payload: { error: message, kind }, timestamp: Date.now() });

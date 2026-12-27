@@ -96,10 +96,12 @@ export class ResearchService {
   /** Task-lifecycle cleanup on the shared bus (no polling — event driven). */
   attach(bus: AgentEventBus): () => void {
     const offCompleted = bus.on('TASK_COMPLETED', (e) => this.endTask(e.taskId ?? ''));
+    const offUncertain = bus.on('TASK_UNCERTAIN', (e) => this.endTask(e.taskId ?? ''));
     const offFailed = bus.on('TASK_FAILED', (e) => this.endTask(e.taskId ?? ''));
     const offCancelled = bus.on('TASK_CANCELLED', (e) => this.endTask(e.taskId ?? ''));
     return () => {
       offCompleted();
+      offUncertain();
       offFailed();
       offCancelled();
     };

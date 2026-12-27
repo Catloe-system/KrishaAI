@@ -291,8 +291,14 @@ console.log("Knowledge Graph v1\n");
   assertEqual(facade.graph.stats().edges, idle.edges, "chitchat leaves the graph unchanged");
 
   // Task completion: task -produces-> result (0.7), task -uses-> tools (0.8).
+  const unverifiedPlan = facade.indexer.indexTaskCompletion({
+    goal: { description: "Unverified fixture" },
+    verification: { outcome: "pass" },
+  });
+  assertEqual(unverifiedPlan.edges.length, 0, "unverified task adds no edges");
   const taskPlan = facade.indexer.indexTaskCompletion({
     goal: { description: "Fix the login bug" },
+    verification: { outcome: "pass", evidence: { kind: "independent" } },
     summary: "Fixed the login validation and all tests pass now",
     plan: {
       steps: [
@@ -387,6 +393,7 @@ console.log("Knowledge Graph v1\n");
         ? {
             goal: { description: "Verify the build" },
             summary: "Production build completed successfully with no type errors",
+            verification: { outcome: "pass", evidence: { kind: "independent" } },
             plan: { steps: [{ toolName: "terminal.execute", status: "completed" }] },
           }
         : undefined,

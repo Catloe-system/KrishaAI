@@ -7,6 +7,7 @@
  */
 import type { AgentTask, ToolPermission, ToolRiskLevel, UiEffect } from './types';
 import type { AgentEvent } from './events';
+import { toolOutcomeName } from './events';
 import { AgentEventBus } from './events';
 import { ToolRegistry } from './toolRegistry';
 import { TaskStore, localStorageAdapter } from './taskState';
@@ -16,6 +17,7 @@ import { PermissionConfirmationManager, PERMISSION_RISK } from './permissionConf
 import { createBrowserTools } from './browserTools';
 import { createScreenTools } from './vision/screenTools';
 import { ScreenObserver } from './vision/screenObserver';
+import { readLocalOcr } from './vision/ocrFrame';
 import { BrowserCaptureSource } from './vision/browserCapture';
 import { LiveScreenWatcher } from './vision/liveWatcher';
 import { ScreenUnderstandingService } from './vision/screenUnderstanding';
@@ -25,10 +27,10 @@ import { isMultiStepRequest, isScreenIntent, isMouseIntent, isKeyboardIntent, is
 import { createOfficeTools } from './office/officeTools';
 import { createCodeReviewTools } from './codeReview/codeReviewTools';
 import { LearningService } from './learning/learningService';
-import { EpisodeLogger, createFetchEpisodeLogger } from './learning/episodeLog';
+import { EpisodeLogger, createFetchEpisodeLogger, buildEpisodeRecord } from './learning/episodeLog';
 import { WorkflowAwarePlanner } from './learning/workflowPlanner';
 import { LearningOrchestrator } from './learning/learningOrchestrator';
-import { SkillPromotionGate } from './learning/skillPromotionGate';
+import { SkillPromotionGate, skillIdForWorkflow } from './learning/skillPromotionGate';
 import { ProblemSolver } from './learning/problemSolver';
 import { SkillEngine, SkillAwarePlanner, createSkillTools } from './skills';
 import { getMemoryService } from './memory/memoryService';
@@ -52,7 +54,7 @@ import { AdaptiveObserver } from './observation/adaptiveObserver';
 import { BrowserAgent } from './browser/browserAgent';
 import { MultimodalService } from './multimodal/multimodalService';
 import { ProactiveService } from './proactive/proactiveService';
-import { PlanEngine } from './planning';
+import { PlanEngine, IntentAwarePlanner } from './planning';
 import { ContextEngine } from './context/index';
 import { KnowledgeGraphFacade } from './knowledge/index';
 import { SemanticIntelligence, semanticGraphSource } from './semantic/index';
@@ -260,7 +262,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     taskResolver: (taskId) => store.get(taskId),
   });
   const problemSolver = new ProblemSolver();
-  const planner = new SkillAwarePlanner(new WorkflowAwarePlanner(new HeuristicPlanner(), learning), skills);
+  const planner = new IntentAwarePlanner(new SkillAwarePlanner(new WorkflowAwarePlanner(new HeuristicPlanner(), learning), skills));
   const core = new AgentCore({
     registry,
     events: bus,
@@ -320,6 +322,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   const captureSource = new BrowserCaptureSource();
   const screenObserver = new ScreenObserver({
     captureSource,
+    ocr: (frame, context) => readLocalOcr(frame, context),
     events: bus,
     permissions,
   });
@@ -803,7 +806,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   // Bandit feedback & automatic safe skill promotion on verified workflows.
   const skillPromotionGate = new SkillPromotionGate();
   const detachBanditSuccess = bus.on('TOOL_COMPLETED', (ev) => {
-    const toolName = String((ev.payload as { toolName?: string } | undefined)?.toolName ?? '');
+    const toolName = toolOutcomeName(ev.payload);
     if (!toolName || toolName === 'system.note') return;
     learningOrchestrator.learningToLearn.trackAttempt(
       toolName,
@@ -814,7 +817,7 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
     );
   });
   const detachBanditFailure = bus.on('TOOL_FAILED', (ev) => {
-    const toolName = String((ev.payload as { toolName?: string } | undefined)?.toolName ?? '');
+    const toolName = toolOutcomeName(ev.payload);
     if (!toolName || toolName === 'system.note') return;
     learningOrchestrator.learningToLearn.trackAttempt(
       toolName,
@@ -824,17 +827,29 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
       learningOrchestrator.store
     );
   });
-  const detachSkillPromo = bus.on('TASK_COMPLETED', () => {
+  const reviewWorkflowEvidence = (completed: boolean) => {
+    const recent = store.list().slice(0, 100);
+    const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 160);
     for (const wf of learning.store.workflows) {
-      if (wf.status !== 'active' || wf.confidence < 0.7 || wf.usage.successfulUses < 3) continue;
-      void skillPromotionGate.evaluateAndPromote(wf, learningOrchestrator.store, {
-        sandboxCheck: async (candidate) => ({
-          passed: candidate.steps.every((s) => registry.get(s.toolName) !== undefined),
-          reason: 'all workflow tools verified in registry',
-        }),
-      });
+      const matching = recent.filter(task => task.plan?.learnedFrom?.workflowId === wf.id ||
+        normalize(task.goal.rawInput) === normalize(wf.trigger.goalPattern));
+      const episodes = matching.map(task => buildEpisodeRecord(task));
+      const route = wf.steps[0]?.toolName;
+      if (route && learningOrchestrator.store.getSkill(skillIdForWorkflow(wf.id))) {
+        skillPromotionGate.checkRegression(skillIdForWorkflow(wf.id), route, episodes, learningOrchestrator.store);
+      }
+      if (completed && wf.status === 'active' && wf.confidence >= 0.7 && wf.usage.successfulUses >= 3) {
+        const proceduralEpisodes = episodes.map((episode, index) => ({
+          ...episode, verified: episode.verified && matching[index].verification?.evidence?.effect === 'state_changing',
+        }));
+        void skillPromotionGate.evaluateAndPromote(wf, learningOrchestrator.store, { recentEpisodes: proceduralEpisodes });
+      }
     }
-  });
+  };
+  const detachPromoComplete = bus.on('TASK_COMPLETED', () => reviewWorkflowEvidence(true));
+  const detachPromoFailure = bus.on('TASK_FAILED', () => reviewWorkflowEvidence(false));
+  const detachPromoUncertain = bus.on('TASK_UNCERTAIN', () => reviewWorkflowEvidence(false));
+  const detachSkillPromo = () => { detachPromoComplete(); detachPromoFailure(); detachPromoUncertain(); };
 
   // Learned Skills v1: subscribe to the shared bus (verified-success learning
   // + skill-reuse outcome recording). Event-driven only; never polls.

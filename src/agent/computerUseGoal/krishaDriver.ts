@@ -233,6 +233,9 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
       // No focus implementation: the runner refuses to type into the wrong
       // window instead of guessing which window to raise.
       focus: false,
+      // Element-bounds grounding is not emitted by uia-snapshot.ps1 yet;
+      // keeping this false prevents click_text recipes from clicking blind.
+      clickText: false,
     },
 
     async observe(): Promise<RawObservation> {
@@ -301,6 +304,9 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         case 'launch': {
           await launchApp(action.app);
           return;
+        }
+        case 'click_text': {
+          throw new Error(`click_text("${action.text}") requires UI Automation element bounds, which this driver does not provide yet`);
         }
         default:
           throw new Error(`unsupported action ${(action as Action).type}`);

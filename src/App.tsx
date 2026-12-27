@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { LocalOcrError, type OcrFailure } from './agent/vision/ocrFrame';
 import { motion, AnimatePresence } from 'motion/react';
 import { Volume2, Move, RotateCcw, Compass, ExternalLink, Folder, X, Sparkles, MapPin, AudioLines, Eye, Camera } from 'lucide-react';
 import {
@@ -103,6 +104,7 @@ import {
 } from './utils/initiationClient';
 import { spfScreenItem } from './agent/spf/index';
 import { getMemoryService } from './agent/memory/memoryService';
+import { formatMemoryEvidence, extractionResponse, type ExtractedMemoryCandidate } from './agent/memory/memoryTypes';
 import { attachMemoryToSystem } from './agent/memory/memoryBridge';
 import { SidebarNav } from './components/SidebarNav';
 import { ConversationsModal } from './components/ConversationsModal';
@@ -159,6 +161,15 @@ import {
  * and is retried at most once.
  */
 const CHAT_REQUEST_TIMEOUT_MS = 120_000;
+
+function storeExtractedMemories(data: { candidates?: ExtractedMemoryCandidate[]; newMemories: string[] }) {
+  const candidates = data.candidates ?? extractionResponse(data.newMemories).candidates;
+  const results = candidates.map(candidate => getMemoryService().rememberExtracted(candidate));
+  return {
+    accepted: results.filter(result => result.action !== 'rejected').length,
+    rejected: results.flatMap(result => result.action === 'rejected' ? [result.reason] : []),
+  };
+}
 
 export default function App() {
   // State
@@ -1117,19 +1128,13 @@ export default function App() {
     setMemories(getMemoryService().displayMemories());
   };
 
-  const handleUpdateMemory = (index: number, newMemory: string) => {
-    const record = getMemoryService().resolveDisplayIndex(index);
-    if (record) {
-      getMemoryService().update(record.id, newMemory);
-    }
+  const handleUpdateMemory = (id: string, newMemory: string) => {
+    getMemoryService().update(id, newMemory);
     setMemories(getMemoryService().displayMemories());
   };
 
-  const handleDeleteMemory = (index: number) => {
-    const record = getMemoryService().resolveDisplayIndex(index);
-    if (record) {
-      getMemoryService().forget(record.id);
-    }
+  const handleDeleteMemory = (id: string) => {
+    getMemoryService().forget(id);
     setMemories(getMemoryService().displayMemories());
   };
 
@@ -1329,10 +1334,18 @@ export default function App() {
       // route — the screenshot never leaves the machine. Cloud vision runs
       // only when the user explicitly turns Offline Computer Use off.
       const offlineVision = settings.offlineVision !== false;
-      const state = await observer.getCurrentState({
-        analyze: offlineVision ? 'local' : 'cloud',
-        question: offlineVision ? undefined : promptQuestion,
-      });
+      let state: Awaited<ReturnType<typeof observer.getCurrentState>>;
+      let ocrFailure: OcrFailure | undefined;
+      try {
+        state = await observer.getCurrentState({
+          analyze: offlineVision ? 'local' : 'cloud',
+          question: offlineVision ? undefined : promptQuestion,
+        });
+      } catch (error) {
+        if (!(error instanceof LocalOcrError)) throw error;
+        ocrFailure = error.ocrFailure;
+        state = await observer.getCurrentState({ analyze: 'local', skipOcr: true, maxAgeMs: 0 });
+      }
 
       // SPF EP-12 — screen-derived content is sanitized BEFORE it becomes a
       // chat message (which persists to localStorage and feeds the cloud chat
@@ -1342,39 +1355,19 @@ export default function App() {
 
       let summary = spfCleanScreenText(state.analysis.summary ?? '');
       let texts = (state.analysis.texts || []).map((t) => ({ ...t, text: spfCleanScreenText(t.text) }));
+      if (state.analysis.provider === 'local_ocr') {
+        texts = texts.map(t => ({
+          ...t, text: spfScreenItem(t.text, 'local:screen-vision-ocr', state.id, 'digest').text,
+        })).filter(t => t.text);
+      }
       let textSummary = texts.map((t) => t.text).filter(Boolean).join(' • ');
 
-      if (offlineVision && state.snapshotRef) {
-        // On-device OCR through /api/screen/understand (local PowerShell OCR
-        // worker, SPF-screened) — real text extraction with zero upload.
-        try {
-          const dataUrl = observer.getSnapshot(state.snapshotRef);
-          if (dataUrl) {
-            const res = await fetch('/api/screen/understand', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                image: dataUrl,
-                activeWindowTitle: state.activeWindow?.available ? state.activeWindow.title : undefined,
-              }),
-            });
-            const body = await res.json();
-            if (body?.success && Array.isArray(body.result?.lines) && body.result.lines.length > 0) {
-              const ocrLines = body.result.lines
-                .slice(0, 40)
-                .map((l: { t?: string }) => spfScreenItem(String(l.t ?? ''), 'local:screen-vision-ocr', state.id, 'digest').text)
-                .filter(Boolean);
-              if (ocrLines.length > 0) {
-                texts = ocrLines.map((t: string) => ({ text: t, confidence: 0.8 }));
-                textSummary = ocrLines.join(' • ');
-                summary =
-                  `Read your screen with local OCR (${ocrLines.length} visible lines) — nothing was uploaded. ` +
-                  `Active window: ${state.activeWindow?.available ? state.activeWindow.title : 'unknown'}.`;
-              }
-            }
-          }
-        } catch {
-          // OCR unavailable — keep the local pixel-analysis summary honestly.
+      if (offlineVision) {
+        if (!ocrFailure && state.analysis.provider === 'local_ocr' && textSummary) {
+          summary = `Local OCR found ${texts.length} readable line(s).`;
+        } else {
+          const reason = ocrFailure ?? (state.analysis.provider === 'local_ocr' ? 'no_text' : 'unavailable');
+          summary += ` Local OCR was unavailable (${reason}); this is a picture summary, not a reading of the text.`;
         }
       }
 
@@ -1399,7 +1392,7 @@ export default function App() {
       setExpression('happy_sparkle');
       setForcedPose('waving_greeting');
 
-      const speech = `I can see your screen! ${actionData.summary}`;
+      const speech = actionData.summary;
       setLastSpokenText(speech);
 
       // Record in current conversation
@@ -1693,11 +1686,11 @@ export default function App() {
         .then((r) => r.json())
         .then((memData) => {
           if (memData.newMemories && memData.newMemories.length > 0) {
-            getMemoryService().rememberMany(memData.newMemories, { source: 'conversation_extract' });
+            const result = storeExtractedMemories(memData);
             setMemories(getMemoryService().displayMemories());
             activityFeedRef.current?.push(
-              `Learned ${memData.newMemories.length} new ${memData.newMemories.length === 1 ? 'memory' : 'memories'}.`,
-              'success'
+              `Saved ${result.accepted} memories.${result.rejected.length ? ' Some were rejected. ' + result.rejected[0] : ''}`,
+              result.rejected.length ? 'info' : 'success'
             );
           }
         })
@@ -2503,6 +2496,7 @@ export default function App() {
     // no extra model call). The delegated branch returns earlier, so this
     // cannot double-emit for agent-routed messages.
     try {
+      getMemoryService().recordUserInput(text);
       agentSystemRef.current?.learningOrchestrator?.enqueueConversation(
         text,
         targetConvo.id,
@@ -2527,7 +2521,7 @@ export default function App() {
         // message go into the prompt, never the whole database.
         memories: getMemoryService()
           .recall(text, { limit: 8 })
-          .map((m) => m.content),
+          .map(formatMemoryEvidence),
         userName: settings.userName,
         companionNotes: settings.companionNotes,
         userLocation: currentActiveLocation || undefined,
@@ -2562,6 +2556,11 @@ export default function App() {
             body: JSON.stringify(chatPayload),
             signal: controller.signal,
           });
+          if (res.status === 503) {
+            const unavailable = await res.json();
+            if (unavailable.code === 'MODEL_UNAVAILABLE') return unavailable;
+            throw new Error('Chat service unavailable');
+          }
           if (!res.ok) throw new Error(`chat request failed (HTTP ${res.status})`);
           return await res.json();
         } finally {
@@ -2578,9 +2577,9 @@ export default function App() {
         data = await postChat();
       }
 
-      const botReply = data.reply || "I'm right here with you.";
+      const botReply = data.reply || 'The chat model did not return a response.';
       activityFeedRef.current?.resolve('chat:reply');
-      activityFeedRef.current?.push('Response ready.', 'success');
+      activityFeedRef.current?.push(data.modelUnavailable ? 'The chat model is unavailable.' : 'Response ready.', data.modelUnavailable ? 'error' : 'success');
 
       // Compute best matched nuanced expression & micro-gesture
       const clientAnalyzedEmotion = analyzeSentimentAndKeywords(botReply);
@@ -2673,7 +2672,7 @@ export default function App() {
       }
 
       // Asynchronously extract memory in the background
-      fetch('/api/memory/extract', {
+      if (!data.modelUnavailable) fetch('/api/memory/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2685,11 +2684,11 @@ export default function App() {
         .then((r) => r.json())
         .then((memData) => {
           if (memData.newMemories && memData.newMemories.length > 0) {
-            getMemoryService().rememberMany(memData.newMemories, { source: 'conversation_extract' });
+            const result = storeExtractedMemories(memData);
             setMemories(getMemoryService().displayMemories());
             activityFeedRef.current?.push(
-              `Learned ${memData.newMemories.length} new ${memData.newMemories.length === 1 ? 'memory' : 'memories'}.`,
-              'success'
+              `Saved ${result.accepted} memories.${result.rejected.length ? ' Some were rejected. ' + result.rejected[0] : ''}`,
+              result.rejected.length ? 'info' : 'success'
             );
           }
         })
@@ -3418,7 +3417,11 @@ export default function App() {
       <MemoryModal
         isOpen={activeModal === 'memory'}
         onClose={() => setActiveModal(null)}
-        memories={memories}
+        memories={getMemoryService().displayRecords()}
+        tasks={(agentSystemRef.current?.core.store.list().slice(0, 50) ?? []).map(task => ({
+          id: task.id, goal: task.goal.description, status: task.status,
+          outcome: task.verification?.outcome, updatedAt: task.updatedAt,
+        }))}
         onAddMemory={handleAddMemory}
         onUpdateMemory={handleUpdateMemory}
         onDeleteMemory={handleDeleteMemory}

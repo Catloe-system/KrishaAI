@@ -61,7 +61,7 @@ export class ProactiveContext {
       this.activeTaskId = event.taskId;
       this.activeTaskStartedAt = now;
     }
-    if ((event.name === 'TASK_COMPLETED' || event.name === 'TASK_FAILED' || event.name === 'TASK_CANCELLED') && this.activeTaskId === event.taskId) {
+    if ((event.name === 'TASK_COMPLETED' || event.name === 'TASK_UNCERTAIN' || event.name === 'TASK_FAILED' || event.name === 'TASK_CANCELLED') && this.activeTaskId === event.taskId) {
       this.activeTaskId = null;
     }
   }

@@ -12,6 +12,8 @@ import { fail, ok } from '../types';
 import type { AgentTool } from '../types';
 import type { ProjectEngine } from './projectEngine';
 import { isStale } from './projectTypes';
+import { buildProjectBriefing, summarizeProjectBriefing } from './projectBriefing';
+import { classifyProjectBriefing } from '../planner';
 
 export interface ProjectToolsDeps {
   projects: ProjectEngine;
@@ -121,6 +123,19 @@ export function createProjectTools(deps: ProjectToolsDeps): AgentTool[] {
     capabilities: ['project.status'],
     permissions: ['memory.access'],
     verification: { strategy: 'self_reported', description: 'Bounded dev-status record in the project profile' },
+    verifyGoal(goal, step) {
+      const request = classifyProjectBriefing(goal.rawInput);
+      const root = String(step.input.root ?? '');
+      if (!request || request.input.root !== root || Object.keys(step.input).length !== 1) return undefined;
+      const profile = projects.profile(root);
+      const output = step.result?.output as { briefing?: { goal?: string; progress?: string; blockers?: string[]; statusUpdatedAt?: number } } | undefined;
+      if (!profile || !output?.briefing ||
+          output.briefing.goal !== profile.dev.goal ||
+          output.briefing.progress !== profile.dev.progress ||
+          output.briefing.statusUpdatedAt !== profile.dev.updatedAt ||
+          JSON.stringify(output.briefing.blockers) !== JSON.stringify(profile.dev.blockers ?? [])) return undefined;
+      return { kind: 'independent', source: 'project.store', detail: 'Briefing matched the current stored project status.' };
+    },
     inputSchema: {
       required: ['root'],
       optional: ['goal', 'progress', 'blockers', 'completed'],
@@ -138,7 +153,15 @@ export function createProjectTools(deps: ProjectToolsDeps): AgentTool[] {
       const hasPatch = Object.keys(patch).length > 0;
       const result = await projects.status(root, hasPatch ? (patch as { goal?: string; progress?: string; blockers?: string[]; completed?: string[] }) : undefined);
       if (!result.ok) return fail(result.reason ?? 'status failed', { errorKind: 'invalid_input', retryable: false });
-      return ok({ output: { name: result.name, dev: result.dev, updated: hasPatch } });
+      const profile = projects.profile(root);
+      const briefing = profile ? buildProjectBriefing(profile) : undefined;
+      return ok({ output: {
+        name: result.name,
+        dev: result.dev,
+        updated: hasPatch,
+        briefing,
+        summary: briefing ? summarizeProjectBriefing(briefing) : undefined,
+      } });
     },
   };
 

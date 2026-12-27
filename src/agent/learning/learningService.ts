@@ -69,7 +69,6 @@ export class LearningService {
   readonly registry: ToolRegistry;
   readonly events: AgentEventBus;
   readonly store: LearningWorkflowStore;
-  private memory?: MemoryService;
   private taskResolver?: (taskId: string) => AgentTask | undefined;
   private detachFns: Array<() => void> = [];
 
@@ -77,7 +76,6 @@ export class LearningService {
     this.registry = options.registry;
     this.events = options.events;
     this.store = options.store ?? new LearningWorkflowStore(options.storage ?? localStorageAdapter);
-    this.memory = options.memory;
     this.taskResolver = options.taskResolver;
   }
 
@@ -163,6 +161,10 @@ export class LearningService {
       return this.recordFailureEvidence(task, steps, outcome);
     }
 
+    if (outcome !== 'verified_success' || task.verification?.evidence?.effect !== 'state_changing') {
+      return { learned: false, reason: 'Procedural learning requires independently verified state-changing evidence.' };
+    }
+
     if (steps.length < 2) return { learned: false, reason: 'fewer than 2 executable steps' };
 
     // Safety: never learn workflows that chain high/critical-risk tools —
@@ -218,7 +220,6 @@ export class LearningService {
         },
         timestamp: Date.now(),
       });
-      this.mirrorToMemory(existing);
       return { learned: true, workflowId: existing.id, version: existing.version, reason: 'reinforced existing workflow' };
     }
 
@@ -248,7 +249,6 @@ export class LearningService {
       payload: { workflowId: workflow.id, name: workflow.name, steps: steps.length, confidence: workflow.confidence },
       timestamp: Date.now(),
     });
-    this.mirrorToMemory(workflow);
     return { learned: true, workflowId: workflow.id, version: workflow.version, reason: 'new workflow candidate' };
   }
 
@@ -531,16 +531,16 @@ export class LearningService {
           s.status === 'uncertain' ||
           (includeFailed && s.status === 'failed')
       )
-      .filter((s) => s.toolName !== 'system.note')
+      .filter((s) => s.toolName !== 'system.note' && s.toolName !== 'chat.report')
       .map((s, index) => toWorkflowStep(s, index + 1));
   }
 
   private outcomeOf(task: AgentTask): OutcomeKind {
-    const verified =
-      task.status === 'completed' &&
-      (task.plan?.steps ?? []).every((s) => s.status === 'completed' || s.status === 'skipped' || s.status === 'uncertain');
-    const anyUncertain = (task.plan?.steps ?? []).some((s) => s.status === 'uncertain');
-    if (task.status === 'completed') return anyUncertain ? 'unverified_success' : verified ? 'verified_success' : 'unverified_success';
+    if (task.status === 'completed') {
+      return task.verification?.outcome === 'pass' && task.verification.evidence?.kind === 'independent'
+        ? 'verified_success' : 'unverified_success';
+    }
+    if (task.status === 'uncertain' || task.status === 'interrupted') return 'unverified_failure';
     return task.status === 'cancelled' ? 'unverified_failure' : 'verified_failure';
   }
 
@@ -567,29 +567,6 @@ export class LearningService {
     return capability ?? null;
   }
 
-  /**
-   * Phase 2 memory integration: reflect a reusable workflow into the existing
-   * MemoryService. MemoryService.remember() merges duplicates (similarity ≥
-   * 0.62), so repeated reinforcement raises confidence instead of duplicating,
-   * and only a compact workflowId link is stored — never raw payloads.
-   */
-  private mirrorToMemory(workflow: LearnedWorkflow): void {
-    if (!this.memory) return;
-    const level = confidenceLevel(workflow.confidence);
-    if (level !== 'usable' && level !== 'trusted') return;
-    try {
-      this.memory.remember(`Workflow: ${workflow.name}`, {
-        category: 'workflow',
-        source: 'workflow_learning',
-        importance: 0.55,
-        confidence: workflow.confidence,
-        tags: ['phase12', 'reusable'],
-        metadata: { workflowId: workflow.id, version: workflow.version, steps: workflow.steps.length },
-      });
-    } catch {
-      // memory must never break learning
-    }
-  }
 }
 
 function stepSignature(steps: WorkflowStep[]): string {

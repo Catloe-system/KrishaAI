@@ -25,6 +25,7 @@ import type { AgentEventBus } from '../events';
 import type { PermissionManager } from '../permissions';
 import type { DetectedText, ScreenState } from './visionTypes';
 import { spfScreenItem } from '../spf/index';
+import { readLocalOcr } from './ocrFrame';
 
 export interface UnderstoodText extends DetectedText {
   /** Normalized 0..1 bounds relative to the captured frame. */
@@ -53,7 +54,7 @@ export interface ScreenUnderstandingOptions {
   watcher: import('./liveWatcher').LiveScreenWatcher;
   observer: {
     getActiveWindow(): { available: boolean; title?: string; surface?: string };
-    getCurrentState(options?: { maxAgeMs?: number }): Promise<ScreenState>;
+    getCurrentState(options?: { maxAgeMs?: number; analyze?: 'local'; skipOcr?: boolean }): Promise<ScreenState>;
     getSnapshot(ref: string): string | undefined;
   };
   events?: AgentEventBus;
@@ -76,23 +77,6 @@ export const DEFAULT_UNDERSTANDING_LIMITS = {
   maxSnapshots: 3,
   maxTexts: 40,
 };
-
-interface ServerUnderstandResponse {
-  success: boolean;
-  result?: {
-    status: string;
-    message?: string;
-    width?: number;
-    height?: number;
-    ocrMs?: number;
-    totalLines?: number;
-    lines?: Array<{ t: string; x: number; y: number; w: number; h: number; spf?: string }>;
-    redactedLines?: number;
-    categories?: string[];
-  };
-  fallback?: boolean;
-  reason?: string;
-}
 
 /** Best-effort application name from a window title (deterministic, local). */
 export function inferApplication(title: string | undefined): string | undefined {
@@ -243,7 +227,7 @@ export class ScreenUnderstandingService {
     const startedAt = this.nowFn();
     try {
       // Full capture WITH the encoded JPEG — only here (trigger-gated).
-      const state = await this.observer.getCurrentState({ maxAgeMs: 0 });
+      const state = await this.observer.getCurrentState({ maxAgeMs: 0, analyze: 'local', skipOcr: true });
       if (!state.snapshotRef) {
         return this.snapshots[0] ?? null; // no encoded frame available — keep cached understanding
       }
@@ -251,39 +235,10 @@ export class ScreenUnderstandingService {
       if (!dataUrl) return this.snapshots[0] ?? null;
 
       const windowInfo = state.activeWindow;
-      const res = await this.fetchFn('/api/screen/understand', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          image: dataUrl,
-          activeWindowTitle: windowInfo.available ? windowInfo.title : undefined,
-        }),
-      });
-      if (!res.ok) return this.snapshots[0] ?? null;
-      const body = (await res.json()) as ServerUnderstandResponse;
-      if (!body.success || body.result?.status !== 'ok' || !Array.isArray(body.result.lines)) {
-        return this.snapshots[0] ?? null;
-      }
-
-      // SPF screening AGAIN on this side (per-item strip) — the cache must
-      // never hold raw sensitive screen text even if a future server change
-      // altered its policy.
-      const texts: UnderstoodText[] = [];
-      for (const line of body.result.lines.slice(0, this.limits.maxTexts)) {
-        const item = spfScreenItem(line.t, 'perception:understanding-cache', state.id, 'digest');
-        if (!item.text) continue;
-        texts.push({
-          text: item.text,
-          kind: 'content',
-          bounds: {
-            x: line.x / (body.result.width || 1),
-            y: line.y / (body.result.height || 1),
-            width: line.w / (body.result.width || 1),
-            height: line.h / (body.result.height || 1),
-          },
-          confidence: 0.8,
-        });
-      }
+      const recognized = await readLocalOcr({ dataUrl }, {
+        activeWindowTitle: windowInfo.available ? windowInfo.title : undefined,
+      }, this.fetchFn, text => spfScreenItem(text, 'perception:understanding-cache', state.id, 'digest').text);
+      const texts: UnderstoodText[] = recognized.lines.slice(0, this.limits.maxTexts);
 
       const snapshot: ScreenUnderstandingSnapshot = {
         id: `under_${state.id}`,
@@ -296,11 +251,11 @@ export class ScreenUnderstandingService {
         },
         application: inferApplication(windowInfo.available ? windowInfo.title : undefined),
         texts,
-        totalLines: body.result.totalLines ?? texts.length,
-        redactedLines: body.result.redactedLines ?? 0,
-        categories: body.result.categories,
+        totalLines: recognized.totalLines ?? texts.length,
+        redactedLines: recognized.redactedLines ?? 0,
+        categories: recognized.categories,
         source: 'ocr',
-        ocrMs: body.result.ocrMs,
+        ocrMs: recognized.ocrMs,
       };
 
       this.snapshots.unshift(snapshot);

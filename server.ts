@@ -43,6 +43,7 @@ import {
 } from "./src/agent/routing";
 import { generateChatOrUnavailable, CHAT_UNAVAILABLE } from './src/agent/routing/chatAvailability';
 import { createFileEpisodeSink } from "./src/server/episodeLogFile";
+import { createRedTeamRouter } from "./src/server/redteamRouter";
 import {
   EpisodeLogger,
   redactEpisode,
@@ -746,6 +747,20 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   "/api/connectors/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
   "/api/voice/bridge/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
   "/api/intelligence/status": { stopBlock: false, rate: { group: "runtime-status", limit: 30, windowMs: 60_000 } },
+  // Red Team Plane (Phase 0) — every side-effecting red-team route rides
+  // redteam.engagement (default-DENY permission), is blocked while the
+  // emergency stop is active, and rate-limited as one bucket. Reads
+  // (list/get/findings/runs/health/pending) are NOT in this table and ride
+  // the operator baseline like the fs reads. Inside the plane, the RoE
+  // gate + HITL tiers are the fine-grained authority (see
+  // src/agent/redteam/guardrails/).
+  "/api/redteam/engagement/create": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/engagement/approve": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/engagement/start": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 10, windowMs: 60_000 } },
+  "/api/redteam/engagement/pause": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/engagement/resume": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 10, windowMs: 60_000 } },
+  "/api/redteam/engagement/abort": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/approval/decision": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 30, windowMs: 60_000 } },
 };
 
 app.use((req, res, next) => {
@@ -756,6 +771,11 @@ app.use((req, res, next) => {
   }
   enforce({ permission: rule.permission, stopBlock: rule.stopBlock, rate: rule.rate })(req, res, next);
 });
+
+// Red Team Plane (Phase 0) — mounted AFTER the ENFORCED_ROUTES middleware
+// so every side-effecting route passes through it (redteam.engagement is
+// default-deny). See src/agent/redteam/ + krisha-redteam-blueprint.md.
+app.use("/api/redteam", createRedTeamRouter());
 
 // Lazy Google GenAI Client
 let genAIClient: GoogleGenAI | null = null;
@@ -3846,43 +3866,48 @@ class PowerShellWorker {
   private buffer = "";
   private seq = 0;
   private queue: Promise<unknown> = Promise.resolve();
-  private pending: { id: number; resolve: (out: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout } | null = null;
+  // The request in flight AND the process it runs on: a worker that was
+  // killed on a timeout reports its exit a moment later — by then the next
+  // request may already be running on a fresh worker, and it is not that
+  // worker's exit, nor that request's failure.
+  private pending: { id: number; resolve: (out: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; proc: unknown } | null = null;
+
+  /** A worker exited or failed: retire it, and fail only the request that ran on it. */
+  private retire(proc: unknown, err: Error): void {
+    if (this.proc === proc) this.proc = null;
+    if (this.pending && this.pending.proc === proc) {
+      clearTimeout(this.pending.timer);
+      const p = this.pending;
+      this.pending = null;
+      p.reject(err);
+    }
+  }
 
   private ensureProcess(): void {
     if (this.proc && this.proc.stdin && !this.proc.killed) return;
     this.buffer = "";
-    this.proc = _spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"], {
+    const proc = _spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
-    this.proc.on("error", (err) => {
-      this.proc = null;
-      if (this.pending) {
-        clearTimeout(this.pending.timer);
-        const p = this.pending;
-        this.pending = null;
-        p.reject(new Error(`PowerShell worker error: ${String((err as Error)?.message || err)}`));
-      }
+    this.proc = proc;
+    proc.on("error", (err) => {
+      this.retire(proc, new Error(`PowerShell worker error: ${String((err as Error)?.message || err)}`));
     });
-    this.proc.stdin?.on("error", () => {
+    proc.stdin?.on("error", () => {
       /* ignore EPIPE when worker fails to spawn */
     });
-    this.proc.stdout!.on("data", (d: Buffer) => this.onData(String(d)));
-    this.proc.stderr!.on("data", () => {
+    // Output is tagged with the worker it came from: anything a retired
+    // (killed) worker still prints is stale and is dropped.
+    proc.stdout!.on("data", (d: Buffer) => this.onData(String(d), proc));
+    proc.stderr!.on("data", () => {
       /* stderr noise (progress) is ignored */
     });
-    this.proc.on("exit", () => {
-      this.proc = null;
-      if (this.pending) {
-        clearTimeout(this.pending.timer);
-        const p = this.pending;
-        this.pending = null;
-        p.reject(new Error("PowerShell worker exited"));
-      }
-    });
+    proc.on("exit", () => this.retire(proc, new Error("PowerShell worker exited")));
   }
 
-  private onData(chunk: string): void {
+  private onData(chunk: string, proc: unknown): void {
+    if (this.proc !== proc) return;
     this.buffer += chunk;
     if (!this.pending) return;
     const marker = `REQDONE ${this.pending.id}`;
@@ -3903,6 +3928,8 @@ class PowerShellWorker {
     } catch {
       /* ignore */
     }
+    // A request in flight is rejected when the process reports its exit
+    // (retire) — it is never left pending, and never replayed.
     this.proc = null;
   }
 
@@ -3927,13 +3954,14 @@ class PowerShellWorker {
   private runNow(script: string, timeoutMs: number): Promise<string> {
     this.ensureProcess();
     const id = ++this.seq;
+    const proc = this.proc;
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = null;
         this.kill(); // stuck — the next call respawns a fresh worker
         reject(new Error("PowerShell worker timed out"));
       }, timeoutMs);
-      this.pending = { id, resolve, reject, timer };
+      this.pending = { id, resolve, reject, timer, proc };
       this.proc!.stdin!.write(`${script}\nWrite-Output "REQDONE ${id}"\n`);
     });
   }
@@ -3948,6 +3976,11 @@ async function runMouseScript(script: string, timeoutMs: number = MOUSE_PS_TIMEO
   try {
     return await mouseWorker.run(script, timeoutMs);
   } catch (err) {
+    // A script whose worker was KILLED (it timed out) or DIED mid-run may
+    // already have acted — a click sent, half a text typed. Running it again
+    // would repeat that input, so those failures are reported, never replayed.
+    // The fallback is only for a worker that could not be used at all.
+    if (/timed out|exited/i.test(String((err as Error)?.message || err))) throw err;
     // Fallback: one-shot invocation if the persistent worker is unavailable.
     const { stdout } = await execFile(
       "powershell.exe",
@@ -4335,11 +4368,22 @@ app.post("/api/computer/uia-snapshot", async (_req, res) => {
       success: true,
       title: typeof parsed.title === "string" ? parsed.title : "",
       app: typeof parsed.app === "string" ? parsed.app : "",
+      // Elements pass through as the fixed script reports them (id, name,
+      // type, bounds, pattern availability, and the text of editable controls).
       elements: Array.isArray(parsed.elements) ? parsed.elements : [],
       error: typeof parsed.error === "string" ? parsed.error : "",
+      // Honest about what was NOT listed: the snapshot is partial when true.
+      truncated: parsed.truncated === true,
+      ...(Number.isFinite(parsed.total) ? { total: parsed.total } : {}),
     });
   } catch (err: any) {
-    res.json({ success: false, error: String(err?.message || err).slice(0, 300) });
+    const message = String(err?.message || err).slice(0, 300);
+    // A worker that timed out was killed (runMouseScript): the screen was NOT
+    // read. Answer with a status the client can tell apart from "ran and found
+    // nothing" (HTTP 200, success:false) — a timeout is never retried, a worker
+    // that died or cannot take the request may be.
+    const status = /timed out/i.test(message) ? 504 : 503;
+    res.status(status).json({ success: false, error: message });
   }
 });
 
@@ -5194,6 +5238,11 @@ app.post("/api/safety/stop/activate", (req, res) => {
   }
   try {
     const result = activateStop(String(req.body?.reason ?? "operator requested emergency stop"), "http");
+    // An input script that is in flight when the stop is activated would keep
+    // sending its keystrokes or clicks; ending the worker ends the script. The
+    // worker respawns on the next request, and the interrupted request fails
+    // (runMouseScript never replays a script whose worker died).
+    mouseWorker.kill();
     res.json({ success: true, result: { ...result, snapshot: stopSnapshot() } });
   } catch (err) {
     res.status(409).json({ success: false, error: String((err as Error)?.message || err) });

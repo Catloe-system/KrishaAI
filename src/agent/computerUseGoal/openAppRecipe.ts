@@ -43,6 +43,12 @@ export function isStorePrompt(title: string | undefined, requested?: string): bo
   return /\bmicrosoft\s+store\b|\bget\s+(?:an?\s+)?app\b|\bget\s+this\s+app\b|\bstore\b/i.test(title);
 }
 
+/** The name of an app as a window title shows it ("vscode" -> "Visual Studio Code"). */
+export function appLabel(spoken: string): string {
+  const clean = spoken.trim().replace(/\s+/g, ' ');
+  return ALIASES[clean.toLowerCase()] ?? clean.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+}
+
 export function parseOpenAppGoal(goal: string): { spoken: string; label: string } | null {
   if (typeof goal !== 'string' || goal.length > 100) return null;
   const cleaned = goal.trim();
@@ -54,8 +60,7 @@ export function parseOpenAppGoal(goal: string): { spoken: string; label: string 
   if (words.length < 1 || words.length > 3) return null;
   if (!words.every((w) => /^[a-z0-9][a-z0-9.+_-]*$/i.test(w))) return null;
   if (words.some((w) => CONNECTORS.has(w.toLowerCase()))) return null;
-  const label = ALIASES[spoken.toLowerCase()] ?? spoken.replace(/\b[a-z]/g, (c) => c.toUpperCase());
-  return { spoken, label };
+  return { spoken, label: appLabel(spoken) };
 }
 
 function createOpenAppVerifier(label: string): Verifier {

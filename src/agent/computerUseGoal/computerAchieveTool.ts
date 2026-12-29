@@ -17,6 +17,7 @@ import type { AgentTool, ToolPermission, ToolResult } from '../types';
 import { ok, fail } from '../types';
 import { achieveGoal, type AchieveDeps } from './achieve';
 import { parseCalculatorGoal } from './calculatorRecipe';
+import { ACHIEVE_RUN_BUDGET_MS, achieveToolTimeoutMs } from './timeBudget';
 import type { EpisodeStep } from '../learning/episodeLog';
 
 /**
@@ -54,7 +55,13 @@ export type ComputerAchieveToolDeps = Omit<AchieveDeps, 'signal'> & {
 };
 
 export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentTool[] {
-  const maxMs = deps.limits?.maxMs ?? 90_000;
+  // ONE run budget for every path, recipe or vision (timeBudget.ts). The
+  // runner stops itself inside it and reports honestly; the step timeout is
+  // the budget plus a fixed margin for the last action to finish in. A recipe
+  // that asks for a longer budget gets this one: a longer run could never
+  // have used it — the step used to be killed first, and the run went on unseen.
+  const maxMs = deps.limits?.maxMs ?? ACHIEVE_RUN_BUDGET_MS;
+  const limits = { maxMs, ...deps.limits };
   return [
     {
       name: 'computer.achieve',
@@ -87,7 +94,7 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
           ...(output.route === 'recipe' && (output.actions ?? 0) > 0 ? { effect: 'state_changing' as const } : {}),
         };
       },
-      timeoutMs: maxMs + 20_000,
+      timeoutMs: achieveToolTimeoutMs(maxMs),
       retryPolicy: { maxAttempts: 1 }, // never auto-retry: a retry would repeat real clicks and keystrokes
       async execute(input, ctx): Promise<ToolResult> {
         const goal = typeof input.goal === 'string' ? input.goal.trim() : '';
@@ -98,12 +105,12 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
           });
         }
         // The task's own signal (the Agent Core aborts it when the emergency
-        // stop fires) wins; getSignal() is the fallback for callers that drive
-        // the tool directly.
+        // stop fires or the step times out) wins; getSignal() is the fallback
+        // for callers that drive the tool directly.
         const signal = ctx?.signal ?? deps.getSignal?.();
         let result;
         try {
-          result = await achieveGoal(goal, { ...deps, signal });
+          result = await achieveGoal(goal, { ...deps, limits, signal });
         } catch (err: any) {
           return fail(`Screen control failed: ${String(err?.message || err)}`, { errorKind: 'execution_error', retryable: false });
         }
@@ -143,7 +150,7 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
           // plainly that she could not confirm the result.
           const unverified =
             `I could not confirm that "${goal}" was completed. ` +
-            `I ${result.stats.actions} action${result.stats.actions === 1 ? '' : 's'} on the screen, ` +
+            `I performed ${result.stats.actions} action${result.stats.actions === 1 ? '' : 's'} on the screen, ` +
             'but no independent check confirmed the result, so I am not going to claim it worked.';
           return fail(unverified, {
             errorKind: 'verification_failed',
@@ -166,6 +173,9 @@ export function createComputerAchieveTool(deps: ComputerAchieveToolDeps): AgentT
  * and reselect a vaguely described file.
  */
 export function createWhatsAppSendFileTool(deps: ComputerAchieveToolDeps): AgentTool[] {
+  // The same single run budget as computer.achieve (timeBudget.ts).
+  const maxMs = deps.limits?.maxMs ?? ACHIEVE_RUN_BUDGET_MS;
+  const limits = { maxMs, ...deps.limits };
   return [{
     name: 'whatsapp.send_file',
     description: 'Attach and send the exact local file supplied by the planner to the named WhatsApp chat. Verify the chat and that the file was sent; never substitute another file or send twice.',
@@ -183,18 +193,18 @@ export function createWhatsAppSendFileTool(deps: ComputerAchieveToolDeps): Agent
       strategy: 'self_reported',
       description: 'The screen runner must independently confirm the named chat and the exact file in the sent conversation before reporting success.',
     },
-    timeoutMs: (deps.limits?.maxMs ?? 90_000) + 20_000,
-    retryPolicy: { maxAttempts: 1 },
-    async execute(input, ctx): Promise<ToolResult> {
-      const path = typeof input.path === 'string' ? input.path.trim() : '';
-      const recipient = typeof input.recipient === 'string' ? input.recipient.trim() : '';
-      if (!path || !recipient || /[\r\n]/.test(path + recipient)) {
-        return fail('WhatsApp file sending needs a valid file path and chat name.', { errorKind: 'invalid_input', retryable: false });
-      }
-      const goal = `In WhatsApp, find and verify the chat named "${recipient}". Attach and send exactly this file, and no other file: "${path}". Do not send a text message. Before sending, verify the selected attachment is this file and the chat name is "${recipient}". Send it once, then verify the file appears as sent in that chat. If the chat or attachment is ambiguous, stop without sending and report the issue.`;
-      let result;
-      try {
-        result = await achieveGoal(goal, { ...deps, signal: ctx?.signal ?? deps.getSignal?.() });
+      timeoutMs: achieveToolTimeoutMs(maxMs),
+      retryPolicy: { maxAttempts: 1 },
+      async execute(input, ctx): Promise<ToolResult> {
+        const path = typeof input.path === 'string' ? input.path.trim() : '';
+        const recipient = typeof input.recipient === 'string' ? input.recipient.trim() : '';
+        if (!path || !recipient || /[\r\n]/.test(path + recipient)) {
+          return fail('WhatsApp file sending needs a valid file path and chat name.', { errorKind: 'invalid_input', retryable: false });
+        }
+        const goal = `In WhatsApp, find and verify the chat named "${recipient}". Attach and send exactly this file, and no other file: "${path}". Do not send a text message. Before sending, verify the selected attachment is this file and the chat name is "${recipient}". Send it once, then verify the file appears as sent in that chat. If the chat or attachment is ambiguous, stop without sending and report the issue.`;
+        let result;
+        try {
+          result = await achieveGoal(goal, { ...deps, limits, signal: ctx?.signal ?? deps.getSignal?.() });
       } catch (err: any) {
         return fail(`WhatsApp file sending failed: ${String(err?.message || err)}`, { errorKind: 'execution_error', retryable: false });
       }

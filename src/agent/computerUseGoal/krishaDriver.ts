@@ -17,14 +17,23 @@
  * chord is split here.
  * ---------------------------------------------------------------------------
  */
-import type { Action, ComputerDriver, ElementQuery, RawObservation } from './computerUseTypes';
-import { AbortedError } from './computerUseTypes';
+import type { Action, ComputerDriver, ElementQuery, RawObservation, ScreenElement, TextControl, TextControlsRead } from './computerUseTypes';
+import { AbortedError, hashString } from './computerUseTypes';
 import type { ComputerControlService } from '../computer/computerControl';
 import type { KeyboardControlService } from '../computer/keyboardControl';
 import type { ClickKind } from '../computer/mouseTypes';
 import type { ScreenBounds } from '../computer/mouseTypes';
 import type { CapturedFrame } from '../vision/visionTypes';
-import { readUiaSnapshot, visibleTextOf, isStopError, ObservationUnavailableError, type UiaSnapshot } from './uiaSnapshot';
+import {
+  readUiaSnapshot,
+  visibleTextOf,
+  isStopError,
+  ObservationUnavailableError,
+  isTextControlType,
+  controlTypeName,
+  type UiaContent,
+  type UiaSnapshot,
+} from './uiaSnapshot';
 
 /** A local screen capture — never a model call. */
 export type LocalCapture = () => Promise<CapturedFrame | null>;
@@ -38,8 +47,8 @@ export interface KrishaDriverDeps {
   capture: LocalCapture;
   /** Real screen bounds in pixels. */
   screenBounds: ScreenBoundsReader;
-  /** Foreground-window UI Automation reader (server route). */
-  uia?: () => Promise<UiaSnapshot | null>;
+  /** Foreground-window UI Automation reader (server route). Receives the run's cancellation signal. */
+  uia?: (signal?: AbortSignal) => Promise<UiaSnapshot | null>;
   /** How long a capture may take before it counts as "no image" (ms). */
   captureTimeoutMs?: number;
   /** Optional callback for per-phase timing (start/end ms, Date.now() base). */
@@ -85,11 +94,66 @@ const FRAME_TTL_MS = 250;
 /** A plain wait (the launch needs a moment for the shell to react). */
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+const NOT_READ_BECAUSE: Record<string, string> = {
+  password: 'the control is a password field; its text is never read',
+  'read-only': 'the control is read-only; its text is not read',
+  'read-only-status-unknown': 'the control does not say whether it is read-only, so its text was not read',
+  'text-read-budget': 'the window has more editable controls than are read in one look',
+};
+
+/**
+ * The snapshot's statement about one control's text, in the runner's
+ * vocabulary: read, unavailable (no text pattern), or inaccessible (never
+ * read on purpose, or the read failed). "Could not read" and "read an empty
+ * string" stay two different results all the way up.
+ */
+export function toContentRead(content: UiaContent | undefined): TextControl['content'] {
+  if (!content) return { status: 'unavailable', detail: 'the snapshot did not report text for this control' };
+  if (content.status === 'ok' || content.status === 'empty') {
+    return { status: content.status, source: content.source, text: content.text, truncated: content.truncated };
+  }
+  if (content.status === 'unavailable') {
+    return { status: 'unavailable', detail: 'the control does not expose its text through UI Automation (no ValuePattern or TextPattern)' };
+  }
+  if (content.status === 'error') {
+    return { status: 'inaccessible', detail: `reading the text failed (${content.error.trim() || 'the text could not be read'})` };
+  }
+  if (content.status !== 'withheld' && content.status !== 'skipped') {
+    return { status: 'inaccessible', detail: 'the text was not read' };
+  }
+  return { status: 'inaccessible', detail: NOT_READ_BECAUSE[content.reason] ?? `the text was not read (${content.reason})` };
+}
+
+/** The editable text controls of a snapshot (text inputs and documents only). */
+export function textControlsOf(snapshot: UiaSnapshot | null): TextControl[] {
+  if (!snapshot) return [];
+  const out: TextControl[] = [];
+  for (const e of snapshot.elements) {
+    if (!isTextControlType(e.type)) continue;
+    out.push({
+      ...(e.id ? { id: e.id } : {}),
+      name: e.name,
+      type: controlTypeName(e.type) || 'unknown',
+      ...(e.bounds ? { bounds: e.bounds } : {}),
+      ...(typeof e.offscreen === 'boolean' ? { offscreen: e.offscreen } : {}),
+      ...(typeof e.enabled === 'boolean' ? { enabled: e.enabled } : {}),
+      content: toContentRead(e.content),
+    });
+  }
+  return out;
+}
+
 export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   const { mouse, keyboard, capture, screenBounds } = deps;
-  const readUia = deps.uia ?? (() => readUiaSnapshot());
+  const readUia = deps.uia ?? ((signal?: AbortSignal) => readUiaSnapshot(signal));
   const captureTimeoutMs = deps.captureTimeoutMs ?? CAPTURE_TIMEOUT_MS;
   const onTiming = deps.onTiming;
+
+  /** The cancellation signal of the run currently using the driver (see setAbortSignal). */
+  let runSignal: AbortSignal | undefined;
+  const throwIfAborted = () => {
+    if (runSignal?.aborted) throw new AbortedError('the run was stopped');
+  };
 
   const timed = async <T>(phase: string, fn: () => Promise<T>): Promise<T> => {
     if (!onTiming) return await fn();
@@ -130,19 +194,24 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
   /**
    * Read the foreground window, turning an active emergency stop into an abort.
    *
-   * A TRANSIENT failure (the worker timed out, the server hiccuped) is
-   * retried twice — the screen settles and a run should not die because one
-   * poll missed. A REFUSAL (rate limit, missing permission) is NOT retried:
-   * it is reported, because "I could not look" must never look like "there was
-   * nothing there".
+   * A TRANSIENT failure (the server hiccuped) is retried twice — the screen
+   * settles and a run should not die because one poll missed. A REFUSAL (rate
+   * limit, missing permission) is NOT retried: it is reported, because "I could
+   * not look" must never look like "there was nothing there". A read that TIMED
+   * OUT is not retried either: it already cost most of what one step may spend,
+   * and a provider that did not answer in 20 s will not answer in the next 20.
    */
   const readForeground = async (): Promise<UiaSnapshot | null> => {
     for (let attempt = 0; ; attempt++) {
+      throwIfAborted();
       try {
-        return await readUia();
+        return await readUia(runSignal);
       } catch (err) {
+        // A cancellation (emergency stop, step deadline, operator) stays an abort.
+        if (err instanceof AbortedError) throw err;
         if (isStopError(err)) throw new AbortedError('the emergency stop is active');
-        const transient = err instanceof ObservationUnavailableError && (err.status === 0 || err.status >= 500);
+        const transient =
+          err instanceof ObservationUnavailableError && !err.timedOut && (err.status === 0 || err.status >= 500);
         if (!transient || attempt >= 2) throw err;
         // Short bounded retry: a transient hiccup should cost ~0.5 s total,
         // not 1.2 s of blind sleeps.
@@ -188,7 +257,7 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
       const isSearch = (s: UiaSnapshot | null): boolean =>
         s !== null && (/\bsearch\b/i.test(s.title ?? '') || s.elements.some((e) => e.id === 'SearchTextBox' || /^search\s?box$/i.test(e.name ?? '')));
 
-      await keyboard.pressKey('win', { verify: false });
+      await keyboard.pressKey('win', { verify: false }, runSignal);
       const search = await pollUntilReady(isSearch, 1500);
       if (!isSearch(search)) {
         throw new Error(
@@ -196,19 +265,19 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         );
       }
 
-      await keyboard.type(name, { verify: false });
+      await keyboard.type(name, { verify: false }, runSignal);
       // Poll for the typed query to be visible before committing with Enter.
       await pollUntilReady(
         (s) => s !== null && s.elements.some((e) => e.name?.toLowerCase().includes(name.toLowerCase())),
         800
       );
 
-      await keyboard.pressKey('enter', { verify: false });
+      await keyboard.pressKey('enter', { verify: false }, runSignal);
       // The search UI can stay on top briefly after Enter. Poll until it is
       // gone instead of sleeping a fixed 500 ms; the app window may be there.
       let after = await pollUntilReady((s) => !isSearch(s), 1500);
       if (isSearch(after)) {
-        await keyboard.pressKey('escape', { verify: false });
+        await keyboard.pressKey('escape', { verify: false }, runSignal);
         after = await pollUntilReady((s) => !isSearch(s), 500);
       }
       if (isSearch(after)) {
@@ -233,9 +302,17 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
       // No focus implementation: the runner refuses to type into the wrong
       // window instead of guessing which window to raise.
       focus: false,
-      // Element-bounds grounding is not emitted by uia-snapshot.ps1 yet;
-      // keeping this false prevents click_text recipes from clicking blind.
+      // uia-snapshot.ps1 now reports element bounds, but click_text grounding is
+      // still not wired through perform(); keeping this false prevents
+      // click_text recipes from clicking blind.
       clickText: false,
+      // readTextControls() is implemented: the text of an editable control can
+      // be read back and compared — the deterministic check for typing tasks.
+      readContent: true,
+    },
+
+    setAbortSignal(signal: AbortSignal | undefined): void {
+      runSignal = signal;
     },
 
     async observe(): Promise<RawObservation> {
@@ -251,6 +328,29 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         if (text !== undefined) observation.visibleText = text;
         if (image) observation.image = image;
         if (boundsNow) observation.screen = { width: boundsNow.width, height: boundsNow.height };
+        if (snapshot) {
+          if (snapshot.truncated) observation.snapshotTruncated = true;
+          // Elements that have screen bounds (what grounding needs).
+          const elements: ScreenElement[] = [];
+          for (const e of snapshot.elements) {
+            if (!e.bounds) continue;
+            elements.push({ ...(e.id ? { id: e.id } : {}), name: e.name, role: controlTypeName(e.type) || undefined, bounds: e.bounds });
+          }
+          if (elements.length > 0) observation.elements = elements;
+          // Editable text controls, listed separately: their text never enters
+          // `visibleText`, which is what the model is shown.
+          const textControls = textControlsOf(snapshot);
+          if (textControls.length > 0) {
+            observation.textControls = textControls;
+            // Change detection must SEE typed text: accessible names do not
+            // change when a document does, so without this a keystroke that
+            // landed would look like "no effect".
+            const digest = textControls
+              .map((c) => (c.content.status === 'ok' || c.content.status === 'empty' ? `${c.content.text}\u0002${c.content.truncated ? 1 : 0}` : ''))
+              .join('\u0003');
+            observation.fingerprint = hashString(`${snapshot.title ?? ''}\u0001${text ?? ''}\u0001${digest}`);
+          }
+        }
         return observation;
       });
     },
@@ -258,20 +358,24 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
     async perform(action: Action): Promise<void> {
       const phase = `action:${action.type}`;
       await timed(phase, async () => {
+        // A run that was stopped (emergency stop, step deadline) performs no
+        // further input. The signal is also handed to every service call, so a
+        // call that is in flight when the stop comes fails fast.
+        throwIfAborted();
         switch (action.type) {
         case 'click': {
           const kind: ClickKind = action.double ? 'double' : action.button === 'right' ? 'right' : 'left';
           // verify:false — the runner verifies by re-observing after the screen
           // settles; the service's own change detection would duplicate that.
-          await mouse.click(kind, { coordinates: { x: action.x, y: action.y }, verify: false });
+          await mouse.click(kind, { coordinates: { x: action.x, y: action.y }, verify: false }, runSignal);
           return;
         }
         case 'move': {
-          await mouse.moveTo({ coordinates: { x: action.x, y: action.y }, verify: false });
+          await mouse.moveTo({ coordinates: { x: action.x, y: action.y }, verify: false }, runSignal);
           return;
         }
         case 'type': {
-          await keyboard.type(action.text, { verify: false });
+          await keyboard.type(action.text, { verify: false }, runSignal);
           return;
         }
         case 'key': {
@@ -280,10 +384,10 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
           const main = parts.pop() ?? '';
           const modifiers = parts;
           if (modifiers.length === 0) {
-            await keyboard.pressKey(main, { verify: false });
+            await keyboard.pressKey(main, { verify: false }, runSignal);
             return;
           }
-          await keyboard.hotkey(modifiers, main, { verify: false });
+          await keyboard.hotkey(modifiers, main, { verify: false }, runSignal);
           return;
         }
         case 'scroll': {
@@ -294,7 +398,7 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
               : boundsNow
                 ? { x: Math.round(boundsNow.width / 2), y: Math.round(boundsNow.height / 2) }
                 : undefined;
-          await mouse.scroll({ deltaY: action.dy, coordinates, verify: false });
+          await mouse.scroll({ deltaY: action.dy, coordinates, verify: false }, runSignal);
           return;
         }
         case 'wait': {
@@ -333,6 +437,23 @@ export function createKrishaDriver(deps: KrishaDriverDeps): ComputerDriver {
         if (byRole) return byRole.name || null;
       }
       return null;
+      });
+    },
+
+    /**
+     * A FRESH read of the foreground window's editable controls. The verifier
+     * calls this itself, so its evidence is a second look and not the same
+     * observation the decider acted on.
+     */
+    async readTextControls(): Promise<TextControlsRead> {
+      return await timed('readTextControls', async () => {
+        const snapshot = await readForeground();
+        if (!snapshot) throw new ObservationUnavailableError('the screen observation produced no result');
+        return {
+          ...(snapshot.title ? { window: { title: snapshot.title, app: snapshot.app || undefined } } : {}),
+          controls: textControlsOf(snapshot),
+          ...(snapshot.truncated ? { truncated: true } : {}),
+        };
       });
     },
   };

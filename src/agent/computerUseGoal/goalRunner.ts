@@ -33,6 +33,7 @@
 import {
   AbortedError,
   BudgetExhaustedError,
+  DecisionTimeoutError,
   fingerprintOf,
   includesCI,
   type Action,
@@ -40,6 +41,7 @@ import {
   type Criterion,
   type DecideContext,
   type Decision,
+  type Decider,
   type Expectation,
   type Limits,
   type Observation,
@@ -88,6 +90,44 @@ export const realClock: Clock = {
       signal?.addEventListener('abort', onAbort, { once: true });
     }),
 };
+
+/** "12 s" or "450 ms" — for messages. */
+function formatDuration(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms)} ms`;
+}
+
+/**
+ * Run ONE decision under a deadline. The decider gets a signal of its own —
+ * linked to the run's — which is aborted when `capMs` has elapsed, so a slow
+ * model call is cut off instead of outliving the run's time budget (and is
+ * never left answering with nobody listening). The deadline is a real timer:
+ * it bounds real waiting, not the (possibly faked) run clock.
+ */
+function decideWithin(
+  decider: Decider,
+  ctx: DecideContext,
+  signal: AbortSignal | undefined,
+  capMs: number
+): { promise: Promise<Decision>; timedOut: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) controller.abort();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(0, capMs));
+  const promise = (async () => {
+    try {
+      return await decider.decide(ctx, controller.signal);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  })();
+  return { promise, timedOut: () => timedOut };
+}
 
 /* --------------------------- Expectation helpers ------------------------ */
 
@@ -392,7 +432,10 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       if (stats.actions >= L.maxActions) return finish('budget_exhausted', `actions (${L.maxActions})`);
       if (clock.now() - startedAt > L.maxMs) return finish('budget_exhausted', `time (${Math.round(L.maxMs / 1000)} s)`);
 
-      // 3. Ask the decider for ONE decision.
+      // 3. Ask the decider for ONE decision. It may not take longer than the
+      //    time left in the run's budget (checked just above), so it can never
+      //    outlive the run.
+      const timeLeftMs = L.maxMs - (clock.now() - startedAt);
       stats.steps++;
       const ctx: DecideContext = {
         goal,
@@ -406,10 +449,19 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
       };
       notes = [];
       let decision: Decision;
+      const bounded = decideWithin(decider, ctx, opts.signal, timeLeftMs);
       try {
         if (decider.usesModel) stats.modelCalls++;
-        decision = await timePhase('decide', async () => decider.decide(ctx, opts.signal));
+        decision = await timePhase('decide', () => bounded.promise);
       } catch (e: any) {
+        // The decision ran out of the time the run had left: a time budget,
+        // not a bad decision — it must not be asked for again.
+        if (bounded.timedOut()) {
+          return finish('budget_exhausted', `time for a decision (${formatDuration(Math.max(0, timeLeftMs))} was left)`);
+        }
+        if (e instanceof DecisionTimeoutError) {
+          return finish('budget_exhausted', `time (${String(e?.message || e)})`);
+        }
         if (e instanceof AbortedError || opts.signal?.aborted) throw new AbortedError();
         // The model-call budget ran out: that is a budget, not a bad decision.
         if (e instanceof BudgetExhaustedError) {
@@ -667,6 +719,7 @@ export async function runGoal(opts: RunOptions): Promise<RunResult> {
   } catch (e: any) {
     if (e instanceof AbortedError) return finish('aborted', 'stopped by you or by the safety stop');
     if (e instanceof BudgetExhaustedError) return finish('budget_exhausted', `the model-call budget (${String(e?.message || e)})`);
+    if (e instanceof DecisionTimeoutError) return finish('budget_exhausted', `time (${String(e?.message || e)})`);
     return finish('failed', `unexpected error: ${String(e?.message || e).slice(0, 200)}`);
   }
 }

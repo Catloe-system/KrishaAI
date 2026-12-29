@@ -39,6 +39,23 @@ const SIDE_EFFECTING_CAPABILITIES = new Set([
   'application.close',
 ]);
 
+/**
+ * Screen-control sessions. One run drives the real mouse and keyboard for as
+ * long as the step lasts, and when it timed out it may still have been
+ * finishing an action. Recovery never repeats such a run — every strategy
+ * below (RETRY, RE_OBSERVE, REFOCUS...) ends in re-running the step, which
+ * would repeat its clicks and keystrokes. The tools declare maxAttempts 1 for
+ * the same reason. The bounded Phase 16 replanner refuses the same
+ * capabilities (planEngine.proposeReplan): its "diagnose, then one retry"
+ * would re-run the whole session — and re-type what the first run typed.
+ */
+const NEVER_RERUN_CAPABILITIES = new Set(['computer.achieve', 'whatsapp.send_file']);
+
+/** True for a capability whose run must never be repeated automatically (recovery or replanning). */
+export function isNeverRerunCapability(capability: string | undefined): boolean {
+  return capability !== undefined && NEVER_RERUN_CAPABILITIES.has(capability);
+}
+
 export class RecoveryPolicy {
   private maxAttemptsPerStep: number;
   private maxAttemptsPerTask: number;
@@ -127,6 +144,18 @@ export class RecoveryPolicy {
         strategy: 'SAFE_STOP',
         failureType,
         reason: 'Required context value is missing or invalid — halting to prevent cascading error',
+        safeStop: true,
+      };
+    }
+
+    // A screen-control run is never repeated by recovery (see above). This
+    // comes before every strategy that would re-run the step.
+    const capabilityOf = (s: RecoveryEvaluationContext['step']) => s.capability || s.toolName;
+    if (isNeverRerunCapability(capabilityOf(context.step))) {
+      return {
+        strategy: 'SAFE_STOP',
+        failureType,
+        reason: `"${capabilityOf(context.step)}" drives the real mouse and keyboard; recovery never repeats a screen-control run`,
         safeStop: true,
       };
     }

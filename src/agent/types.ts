@@ -215,7 +215,11 @@ export type ToolPermission =
   | 'location.access'
   | 'memory.access'
   | 'vault.manage'
-  | 'vault.retrieve';
+  | 'vault.retrieve'
+  // Red Team Plane (Phase 0): one default-deny domain gating every
+  // side-effecting /api/redteam route at the server boundary; the plane's
+  // own RoE gate + HITL tiers are the fine-grained authority inside.
+  | 'redteam.engagement';
 
 /** Logical tool categories; computer/vision/voice are extension points for Phases 4+. */
 export type ToolCategory =

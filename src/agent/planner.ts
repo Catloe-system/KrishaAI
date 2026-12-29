@@ -16,6 +16,7 @@ import { isKnownKey, isKnownModifier } from './computer/keyboardTypes';
 import { looksLikeReminderRequest } from './reminders/reminderParser';
 import { matchScreenGoal } from './computerUseGoal/screenGoalDetection';
 import { parseOpenAppGoal } from './computerUseGoal/openAppRecipe';
+import { parseTextEntryGoal } from './computerUseGoal/textEntryRecipe';
 import { stripVocativePrefix } from './vocative';
 
 export const REPORT_CLAUSE_RE =
@@ -990,6 +991,23 @@ export function classifyComputerAchieveIntent(clause: string): StepClassificatio
       toolName: 'computer.achieve',
       capability: 'computer.achieve',
       description: `Enter text into the on-screen control and verify it: ${text.slice(0, 70)}`,
+      input: { goal: text },
+    };
+  }
+
+  // Text entry into an APPLICATION, in the shapes people actually use:
+  // "In Notepad, type hello", "write this text in Notepad", "put hello in
+  // notepad", "replace the existing text with this", "check whether the text
+  // was entered correctly". The recipe's own grammar decides (one grammar for
+  // routing and for execution, so the two cannot drift apart); it already
+  // refuses a note about a topic, a file, a field or a box. These used to fall
+  // through to a `system.note` step or to plain chat, where the task could
+  // only be talked about. One closed-loop step types AND reads the text back.
+  if (parseTextEntryGoal(text)) {
+    return {
+      toolName: 'computer.achieve',
+      capability: 'computer.achieve',
+      description: `Enter text on screen and verify it: ${text.slice(0, 70)}`,
       input: { goal: text },
     };
   }

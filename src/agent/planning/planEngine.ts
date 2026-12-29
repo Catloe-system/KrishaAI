@@ -36,6 +36,7 @@ import { buildHierarchy } from './planBuilder';
 import { validatePlan, resolveNodeTool } from './planValidator';
 import { detectAmbiguity, clarificationReason, type ClarificationRequest } from './clarification';
 import { strategyOptions } from './strategySelector';
+import { isNeverRerunCapability } from '../recovery/recoveryPolicy';
 
 export interface PlanEngineOptions {
   registry: ToolRegistry;
@@ -311,6 +312,18 @@ export class PlanEngine {
     // Permission boundaries are never replanned around (spec §15).
     const failedStep = state.flatSteps.find((s) => s.id === failedStepId);
     if (!failedStep) return this.refuse(state, 'failed step not found in flat plan', 'not_replannable');
+    // A screen-control run is never repeated by a plan (recovery stops for the
+    // same capabilities): it drives the real mouse and keyboard, and a failed
+    // or timed-out run may already have typed or clicked — "diagnose, then one
+    // retry" would do all of that a second time.
+    const neverRerun = failedStep.capability || failedStep.toolName;
+    if (isNeverRerunCapability(neverRerun)) {
+      return this.refuse(
+        state,
+        `"${neverRerun}" drives the real mouse and keyboard; a replanned retry would repeat a screen-control run`,
+        'not_replannable'
+      );
+    }
     const resolved = resolveNodeTool(this.registry, failedStep.toolName, failedStep.capability);
     if (!resolved) return this.refuse(state, 'no tool available for the failed step — replanning cannot conjure a capability', 'not_replannable');
     if (this.permissions && this.permissions.missing(resolved.permissions as never).length > 0) {

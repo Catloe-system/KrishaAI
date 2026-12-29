@@ -32,6 +32,7 @@ import { chromeRecipe } from './chromeRecipe';
 import { openAppRecipe } from './openAppRecipe';
 import { whatsappWebRecipe } from './whatsappWebRecipe';
 import { youtubePlayRecipe } from './youtubeRecipe';
+import { textEntryRecipe } from './textEntryRecipe';
 import type { DriverCapabilities, RecipePlan } from './computerUseTypes';
 
 /** Order matters: the more specific recipe first. */
@@ -40,6 +41,9 @@ export const DEFAULT_RECIPES: Recipe[] = [
   youtubePlayRecipe,
   whatsappWebRecipe,
   chromeRecipe,
+  // Typing into an application ("Open Notepad and type ..."): before the bare
+  // open-app recipe, which must not claim a request that also asks for text.
+  textEntryRecipe,
   openAppRecipe,
 ];
 
@@ -90,20 +94,33 @@ const emptyStats = (): RunStats => ({ steps: 0, actions: 0, modelCalls: 0, obser
 
 /**
  * The general loop spends ONE MODEL CALL per step, and a model call is orders
- * of magnitude slower than a local screen read (on a slow link one call can
- * take a minute or more). The fast local budget (the runner default) would
- * cut the run off mid-decision, so the vision path gets a budget that fits
- * the calls it actually makes — still bounded: at most 6 steps, at most 12
- * minutes, and the project's own cloud-vision budget caps the calls per
- * minute on top of that.
+ * of magnitude slower than a local screen read. Two rules keep that inside the
+ * time a caller can wait (see timeBudget.ts):
+ *  - the run's own time budget (`maxMs`, from the caller or the runner default)
+ *    is checked between steps and ends the run honestly;
+ *  - one decision may never take longer than the time LEFT in that budget, so
+ *    a slow call ends as a time budget instead of outliving the run.
+ * The project's own cloud-vision budget caps the calls per minute on top of
+ * that.
  */
 const VISION_LIMITS: Partial<Limits> = {
   maxSteps: 8,
   maxActions: 24,
-  maxMs: 15 * 60_000,
 };
 
 export async function achieveGoal(goalInput: string, deps: AchieveDeps): Promise<AchieveResult> {
+  // The driver is told which signal can stop this run, so a screen read or an
+  // input call that is in flight when the run is stopped (emergency stop, the
+  // caller's deadline) is abandoned instead of finishing unseen.
+  deps.driver.setAbortSignal?.(deps.signal);
+  try {
+    return await runAchieve(goalInput, deps);
+  } finally {
+    deps.driver.setAbortSignal?.(undefined);
+  }
+}
+
+async function runAchieve(goalInput: string, deps: AchieveDeps): Promise<AchieveResult> {
   const goal = typeof goalInput === 'string' ? goalInput.trim() : '';
   if (!goal) {
     return { status: 'failed', goal, verified: false, message: 'I need a goal to work on, for example "open Notepad".', reason: 'empty goal', steps: [], stats: emptyStats(), route: 'none' };
@@ -134,10 +151,15 @@ export async function achieveGoal(goalInput: string, deps: AchieveDeps): Promise
       describeSuccess: plan.describeSuccess,
       allowedWindows: plan.allowedWindows,
       limits: { ...plan.limits, ...deps.limits },
+      requireActionBeforeDone: plan.requireActionBeforeDone,
     });
     const declined = recipeResult.status === 'needs_user' && /^you declined/.test(recipeResult.reason ?? '');
-    const finalForRecipe = recipeResult.status === 'success' || recipeResult.status === 'aborted' || declined;
-    if (finalForRecipe || !deps.visionCall || deps.fallbackToVision === false) {
+    // A recipe that can judge its own goal (allowVisionFallback === false) has
+    // the last word: its outcome IS the evidence, and a model loop could only
+    // repeat what it already did without being able to check it.
+    const mayFallBack = plan.allowVisionFallback !== false && !!deps.visionCall && deps.fallbackToVision !== false;
+    const finalForRecipe = recipeResult.status === 'success' || recipeResult.status === 'aborted' || declined || !mayFallBack;
+    if (finalForRecipe) {
       return { ...recipeResult, route: 'recipe', recipeId: plan.recipeId };
     }
   }

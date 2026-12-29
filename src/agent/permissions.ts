@@ -37,6 +37,11 @@ export const ALL_PERMISSIONS: ToolPermission[] = [
   // retrieval is only ever satisfied by approval-issued single-use grants.
   'vault.manage',
   'vault.retrieve',
+  // Red Team Plane (Phase 0): the entire /api/redteam side-effecting
+  // surface rides this ONE domain, default-deny like vault/mouse — the
+  // operator grants it explicitly before any engagement can run. The
+  // plane's own RoE gate + HITL tiers sit INSIDE, below this coarse gate.
+  'redteam.engagement',
 ];
 
 export type PermissionGrants = Partial<Record<ToolPermission, boolean>>;

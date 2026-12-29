@@ -58,6 +58,63 @@ export interface RawObservation {
   screen?: { width: number; height: number };
   /** Accessible UI elements with screen bounds, when the driver can provide them. */
   elements?: ScreenElement[];
+  /**
+   * The EDITABLE text controls of the foreground window (UI Automation), each
+   * with its text or an explicit statement of why the text could not be read.
+   * Only text inputs and documents appear here, and their text is never put in
+   * `visibleText`: it stays on the device and is used by deterministic checks.
+   */
+  textControls?: TextControl[];
+  /** True when the UI snapshot was cut short (element cap or time budget): what it lists may be incomplete. */
+  snapshotTruncated?: boolean;
+}
+
+/** A fresh look at the foreground window's editable text controls. */
+export interface TextControlsRead {
+  /** The foreground window at the time of this read. Undefined when it could not be told. */
+  window?: { title: string; app?: string };
+  controls: TextControl[];
+  /** True when the snapshot was cut short, so more controls may exist. */
+  truncated?: boolean;
+}
+
+/** Text that was really read from an editable control. */
+export interface ElementContent {
+  /** Which UI Automation pattern supplied the text. */
+  source: 'value' | 'text';
+  /** The text that was read. Empty means the control really is empty. */
+  text: string;
+  /** True when only the first part of a longer text was read. */
+  truncated: boolean;
+}
+
+/**
+ * The result of trying to read a control's text. `ok` / `empty` mean the text
+ * was read; every other status says exactly why it was not, so "could not read"
+ * can never be mistaken for "read an empty string".
+ */
+export type ElementContentRead =
+  | ({ status: 'ok' | 'empty' } & ElementContent)
+  /** The control exposes neither ValuePattern nor TextPattern. */
+  | { status: 'unavailable'; detail: string }
+  /** The text is never read on purpose (password) or the read failed. */
+  | { status: 'inaccessible'; detail: string };
+
+/** One editable text control of the foreground window. */
+export interface TextControl {
+  /** UI Automation id (may be absent). */
+  id?: string;
+  /** Accessible name (may be empty). */
+  name: string;
+  /** Short control type: "Edit", "Document". */
+  type: string;
+  /** Screen rectangle in pixels, when the control has one. */
+  bounds?: { x: number; y: number; width: number; height: number };
+  /** False when the control is not on screen (a click on it would land elsewhere). */
+  offscreen?: boolean;
+  /** False when the control does not accept input. */
+  enabled?: boolean;
+  content: ElementContentRead;
 }
 
 export interface Observation extends RawObservation {
@@ -78,6 +135,8 @@ export interface DriverCapabilities {
   focus: boolean;
   /** perform({type:'click_text'}) is supported via grounded UI Automation bounds. */
   clickText?: boolean;
+  /** readTextControls() is implemented: editable text can be read back deterministically. */
+  readContent?: boolean;
 }
 
 export interface ElementQuery {
@@ -97,6 +156,19 @@ export interface ComputerDriver {
   perform(action: Action): Promise<void>;
   /** Optional: read the text of one UI element (e.g. via UI Automation). */
   readElementText?(query: ElementQuery): Promise<string | null>;
+  /**
+   * Optional: a FRESH look at the foreground window's editable text controls.
+   * Every call re-reads the screen — that is what makes it independent
+   * evidence. Throws when the screen could not be looked at.
+   */
+  readTextControls?(): Promise<TextControlsRead>;
+  /**
+   * Optional: the cancellation signal of the run that is using the driver. The
+   * runner's owner sets it before a run and clears it after, so a read that is
+   * in flight when the run is stopped (emergency stop, step deadline) is
+   * abandoned instead of finishing quietly in the background.
+   */
+  setAbortSignal?(signal: AbortSignal | undefined): void;
 }
 
 /* ------------------------------ Decisions ------------------------------- */
@@ -242,6 +314,20 @@ export class BudgetExhaustedError extends Error {
   }
 }
 
+/**
+ * Thrown when ONE decision did not answer within the time the run can give it.
+ * Like BudgetExhaustedError it is neither a bad decision nor a failure of the
+ * screen: the run stops and says it ran out of time. It replaces the old
+ * behaviour, where a slow vision call was counted as an "unusable reply" and
+ * simply asked for again.
+ */
+export class DecisionTimeoutError extends Error {
+  constructor(message = 'the decision did not answer in time') {
+    super(message);
+    this.name = 'DecisionTimeoutError';
+  }
+}
+
 /* ------------------------------- Results -------------------------------- */
 
 export type RunStatus = 'success' | 'failed' | 'needs_user' | 'aborted' | 'budget_exhausted';
@@ -344,6 +430,15 @@ export interface RecipePlan {
   allowedWindows: string[];
   describeSuccess(results: VerifyResult[]): string;
   limits?: Partial<Limits>;
+  /** Default true: success needs at least one action. A read-only recipe (a check) sets false. */
+  requireActionBeforeDone?: boolean;
+  /**
+   * Default true: when the recipe does not succeed, the general vision loop
+   * may take over. A recipe whose result is itself the evidence sets false —
+   * a model loop cannot re-check what only this recipe can read, and would
+   * only repeat the actions it already performed.
+   */
+  allowVisionFallback?: boolean;
 }
 
 export interface Recipe {

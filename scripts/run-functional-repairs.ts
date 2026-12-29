@@ -15,6 +15,14 @@ const suites = [
   ['integration', 'test-learning-regression.ts'],
   ['integration', 'test-learning-mechanism.ts'],
   ['unit', 'test-knowledge-graph.ts'],
+  // Stage 2 (computer interaction & deterministic verification) — SYNTHETIC: no desktop,
+  // no PowerShell, no UI Automation, no model.
+  ['unit', 'test-uia-element-info.ts'],
+  ['unit', 'test-app-interaction-routing.ts'],
+  ['integration', 'test-text-entry-verifier.ts'],
+  ['integration', 'test-completion-integrity.ts'],
+  ['integration', 'test-timeout-consistency.ts'],
+  // Not listed (needs Windows PowerShell): scripts/test-uia-snapshot-script.ts — run it directly.
 ] as const;
 
 const results: { suite: string; kind: string; passed: boolean; exit: number | null; error?: string }[] = [];

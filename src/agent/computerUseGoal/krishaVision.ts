@@ -13,10 +13,19 @@
  *
  * The adapter returns the model's RAW text; the strict decision parser in
  * visionDecider.ts turns it into exactly one act/done/blocked decision.
+ *
+ * Time (timeBudget.ts): inside the goal runner the decision gets a signal that
+ * is aborted when the time left in the run's budget is used up, so a slow call
+ * ends as the run's own time budget. The timer here is only the backstop for a
+ * call made outside a runner, and it is the whole tool ceiling: no single call
+ * may legitimately take longer than the entire `computer.achieve` step. A
+ * stopped call is reported as what it is — cancelled, or timed out — and is
+ * never left as an anonymous "unusable reply" that the runner asks for again.
  * ---------------------------------------------------------------------------
  */
 import type { VisionCall } from './visionDecider';
-import { AbortedError, BudgetExhaustedError } from './computerUseTypes';
+import { AbortedError, BudgetExhaustedError, DecisionTimeoutError } from './computerUseTypes';
+import { ACHIEVE_TOOL_TIMEOUT_MS } from './timeBudget';
 
 /** Base URL of the local server ('' = same origin, browser default). */
 let SERVER_BASE_URL = '';
@@ -26,13 +35,7 @@ export function setVisionServerBaseUrl(url: string): void {
   SERVER_BASE_URL = url.replace(/\/$/, '');
 }
 
-/**
- * One model call can be slow: the server walks a model waterfall and the link
- * decides how long that takes (a minute or more on a slow connection). The
- * client must outlast ONE step, otherwise a perfectly good decision is thrown
- * away as a timeout. The runner's own budget bounds the whole run.
- */
-const REQUEST_TIMEOUT_MS = 150_000;
+const REQUEST_TIMEOUT_MS = ACHIEVE_TOOL_TIMEOUT_MS;
 
 /** Strip the data-URL prefix — the server expects raw base64. */
 function toBase64(image: unknown): string | null {
@@ -44,12 +47,20 @@ function toBase64(image: unknown): string | null {
 
 /**
  * The adapter handed to `achieveGoal`. One call per `decide()` — the runner
- * counts these, so the model-call budget stays honest.
+ * counts these, so the model-call budget stays honest. `timeoutMs` only
+ * overrides the backstop (it exists so the backstop itself can be tested).
  */
-export function createKrishaVisionCall(): VisionCall {
+export function createKrishaVisionCall(options: { timeoutMs?: number } = {}): VisionCall {
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   return async ({ prompt, image, signal }) => {
+    if (signal?.aborted) throw new AbortedError('the vision call was cancelled');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    // Who ended the call: its own backstop timer, or the run's signal.
+    let ownTimeout = false;
+    const timer = setTimeout(() => {
+      ownTimeout = true;
+      controller.abort();
+    }, timeoutMs);
     const onAbort = () => controller.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -63,6 +74,10 @@ export function createKrishaVisionCall(): VisionCall {
       if (!response.ok) {
         // 423 = the emergency stop is active — an abort, not a model failure.
         if (response.status === 423) throw new AbortedError('the emergency stop is active');
+        // 429 = the route's own rate limit: a budget, not a broken planner.
+        if (response.status === 429) {
+          throw new BudgetExhaustedError('the screen-control route limit for this minute is used up');
+        }
         throw new Error(`vision endpoint returned HTTP ${response.status}`);
       }
       const data: any = await response.json();
@@ -79,6 +94,12 @@ export function createKrishaVisionCall(): VisionCall {
         throw new Error('vision endpoint returned no text');
       }
       return data.text;
+    } catch (err: any) {
+      if (ownTimeout) {
+        throw new DecisionTimeoutError(`the vision call did not answer within ${Math.round(timeoutMs / 1000)} s`);
+      }
+      if (signal?.aborted) throw new AbortedError('the vision call was cancelled');
+      throw err;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);

@@ -1094,12 +1094,22 @@ export class AgentCore {
 
       let result: ToolResult | null = null;
       let executionThrew = false;
+      // Each attempt gets a signal of its own, linked to the task's. It is
+      // aborted when the step deadline fires, so a tool that is still running
+      // at the deadline STOPS — a screen-control run aborts its reads and its
+      // model call — instead of carrying on with nobody listening for its
+      // result. The task's own signal is left untouched: later steps of the
+      // task must still be able to run.
+      const attemptSignal = new AbortController();
+      const linkToTask = () => attemptSignal.abort(signal.reason);
+      signal.addEventListener('abort', linkToTask, { once: true });
+      if (signal.aborted) linkToTask();
       try {
         result = await withTimeoutAndAbort(
           this.registry.execute(tool.name, step.input, {
             taskId: task.id,
             stepId: step.id,
-            signal,
+            signal: attemptSignal.signal,
             memory: taskMemory,
             userRequest: task.goal.rawInput,
             relevantMemories: task.memoryContext,
@@ -1107,7 +1117,11 @@ export class AgentCore {
             permissions: this.permissions,
             timeoutMs: effectiveTimeout,
           }),
-          { timeoutMs: effectiveTimeout, signal }
+          {
+            timeoutMs: effectiveTimeout,
+            signal,
+            onTimeout: () => attemptSignal.abort(new Error('step_timeout')),
+          }
         );
       } catch (err: any) {
         executionThrew = true;
@@ -1124,6 +1138,8 @@ export class AgentCore {
           errorKind: isTimeout ? 'timeout' : 'execution_error',
           retryable: !isTimeout,
         };
+      } finally {
+        signal.removeEventListener('abort', linkToTask);
       }
 
       // VERIFY — never assume success just because the command ran (spec §12).
@@ -1299,13 +1315,24 @@ function safePreview(input: Record<string, unknown>): Record<string, unknown> {
   return preview;
 }
 
-function withTimeoutAndAbort<T>(promise: Promise<T>, opts: { timeoutMs: number; signal: AbortSignal }): Promise<T> {
+function withTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  opts: { timeoutMs: number; signal: AbortSignal; onTimeout?: () => void }
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      opts.signal.removeEventListener('abort', onAbort);
+      // Tell the owner of the tool call that the deadline fired, so the work
+      // behind `promise` is stopped rather than left running unobserved.
+      try {
+        opts.onTimeout?.();
+      } catch {
+        /* stopping the tool must never mask the timeout itself */
+      }
       reject(new Error('step_timeout'));
     }, opts.timeoutMs);
 

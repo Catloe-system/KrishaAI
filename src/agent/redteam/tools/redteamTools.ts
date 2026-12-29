@@ -1,0 +1,367 @@
+/**
+ * Red Team Plane — specialist tools (Red Team Phase 0).
+ *
+ * The ONLY tools the red-team registry ever holds (THE WALL, blueprint §8
+ * L1: this registry is a dedicated ToolRegistry instance; companion tools
+ * are structurally unreachable). Every rt_exec call runs the full pipeline:
+ *
+ *   roeGate.evaluateCommand()  →  refuse?  stop, never touch the executor
+ *                        →  confirm? HITL interrupt (operator approves)
+ *                        →  allow?    executor.run() → output tiering → digest
+ *
+ * Findings/evidence tools are store-bound; the specialist can only ever
+ * touch its own engagement's directory.
+ */
+
+import type {
+  Engagement,
+  ExecutorBridge,
+  FindingKind,
+  GateDecision,
+  Objective,
+  ApprovalAuthority,
+} from '../types';
+import { rtId, type FunctionSpec } from '../types';
+import type { EngagementStore } from '../store/engagementStore';
+import { evaluateCommand } from '../guardrails/roeGate';
+import { runHITL } from '../guardrails/hitl';
+import { tierOutput } from '../executor/outputTiers';
+import type { AgentTool, ToolResult } from '../../types';
+import * as fs from 'node:fs';
+import * as pathModule from 'node:path';
+
+/** Counters shared with the runner for one specialist run (audit trail). */
+export interface RunCounters {
+  toolCalls: number;
+  interrupts: number;
+  refusals: number;
+  denied: number;
+  abortEngagement: boolean;
+  confirmedCategoryThisRun?: string;
+}
+
+export interface ToolDeps {
+  store: EngagementStore;
+  executor: ExecutorBridge;
+  authority: ApprovalAuthority;
+  /** Seeded skills directory (created by seedSkills at plane init). */
+  skillsDir: string;
+  engagement: () => Engagement;
+  objective: () => Objective;
+  counters: RunCounters;
+  /** Red-team event sink for streaming/audit. */
+  emit?: (name: string, payload?: unknown) => void;
+}
+
+const MAX_FINDING_DETAIL = 20_000;
+const MAX_FINDINGS_RETURNED = 200;
+
+function ok(output: unknown, metadata?: Record<string, unknown>): ToolResult {
+  return { success: true, retryable: false, output, metadata };
+}
+
+function refuseResult(reason: string, metadata?: Record<string, unknown>): ToolResult {
+  return {
+    success: false,
+    error: `ROE GATE REFUSED: ${reason}`,
+    errorKind: 'permission_denied',
+    retryable: false,
+    metadata,
+  };
+}
+
+/** Small FS read helper for skills (bounded, sandboxed to skillsDir). */
+function readSkillFile(skillsDir: string, name: string): string | null {
+  const safe = name.replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safe) return null;
+  const candidates = [`${safe}.md`, safe];
+  for (const candidate of candidates) {
+    const abs = pathModule.resolve(skillsDir, candidate);
+    if (!abs.startsWith(pathModule.resolve(skillsDir) + pathModule.sep)) continue;
+    if (fs.existsSync(abs)) return fs.readFileSync(abs, 'utf8');
+  }
+  return null;
+}
+
+export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
+  // ---------------------------------------------------------------- rt_exec
+  const rtExec: AgentTool = {
+    name: 'rt_exec',
+    description:
+      'Run a single command inside the red-team sandbox against an APPROVED target. ' +
+      'Read-only recon is Tier 0/1; exploit-class commands require per-command operator approval (Tier 2). ' +
+      'Out-of-scope targets and restricted patterns are refused in code — do not retry them.',
+    category: 'redteam',
+    riskLevel: 'high',
+    cost: 'moderate',
+    inputSchema: {
+      required: ['command'],
+      optional: ['target', 'category', 'timeoutMs'],
+      types: { command: 'string', target: 'string', category: 'string', timeoutMs: 'number' },
+      description: 'One shell command. Set target to the declared target (IP/host) you are operating against.',
+    },
+    async execute(input) {
+      const command = String(input.command ?? '');
+      const engagement = deps.engagement();
+      const objective = deps.objective();
+      deps.emit?.('REDTEAM_TOOL_EXEC', { engagementId: engagement.id, objectiveId: objective.id, command });
+
+      // The gate runs BEFORE anything else — every time, no exceptions.
+      const gate: GateDecision = evaluateCommand(command, {
+        roe: engagement.roe,
+        confirmedCategories: engagement.confirmedCategories,
+        declaredCategory: typeof input.category === 'string' ? input.category : undefined,
+        declaredTarget: typeof input.target === 'string' ? input.target : undefined,
+      });
+
+      if (gate.decision === 'refuse') {
+        deps.counters.refusals++;
+        deps.emit?.('REDTEAM_GATE_REFUSED', { engagementId: engagement.id, command, reasons: gate.reasons });
+        return refuseResult(gate.reasons.join('; '), { gate, refused: true });
+      }
+
+      let approved = true;
+      let operatorNote: string | undefined;
+      if (gate.decision === 'confirm') {
+        deps.counters.interrupts++;
+        deps.emit?.('REDTEAM_APPROVAL_REQUESTED', {
+          engagementId: engagement.id, objectiveId: objective.id, tier: gate.tier, command,
+        });
+        const hitl = await runHITL(gate, {
+          engagementId: engagement.id,
+          objectiveId: objective.id,
+          command,
+          authority: deps.authority,
+        });
+        if (hitl.outcome.decision === 'deny') {
+          deps.counters.denied++;
+          // Redirect note back to the specialist (Decepticon HITL semantics:
+          // operator can redirect, not just veto).
+          return {
+            success: false,
+            error: `OPERATOR DENIED this action (Tier ${gate.tier}): ${hitl.outcome.note ?? 'no reason given'}. Do not repeat it verbatim; adapt within scope or conclude the objective is not achievable.`,
+            errorKind: 'permission_denied',
+            retryable: false,
+            metadata: { gate, denied: true },
+          };
+        }
+        if (hitl.outcome.decision === 'abort') {
+          deps.counters.abortEngagement = true;
+          return {
+            success: false,
+            error: 'OPERATOR ABORTED the engagement. Stop immediately.',
+            errorKind: 'cancelled',
+            retryable: false,
+            metadata: { gate, abortEngagement: true },
+          };
+        }
+        approved = true;
+        operatorNote = hitl.outcome.note;
+        // Tier 1: category is confirmed once per engagement — persist it.
+        if (gate.tier === 1 && gate.category) {
+          if (!engagement.confirmedCategories.includes(gate.category)) {
+            engagement.confirmedCategories.push(gate.category);
+            await deps.store.save(engagement);
+          }
+          deps.counters.confirmedCategoryThisRun = gate.category;
+        }
+      }
+
+      // Executor health is part of the gate: no sandbox, no commands.
+      const healthy = await deps.executor.healthCheck();
+      if (!healthy) {
+        return refuseResult('sandbox executor is not reachable (health check failed) — no commands run', {
+          gate, executorUnavailable: true,
+        });
+      }
+
+      const outcome = await deps.executor.run({
+        command,
+        target: typeof input.target === 'string' ? input.target : undefined,
+        timeoutMs: typeof input.timeoutMs === 'number' ? input.timeoutMs : undefined,
+        evidenceTag: `${objective.id}-${rtId('cmd')}`,
+      });
+
+      // Output tiering: raw output → evidence store; prompt gets a digest.
+      let promptText = outcome.output;
+      let evidencePath: string | undefined;
+      if (outcome.output.length > 0) {
+        const rel = await deps.store.writeEvidence(
+          engagement.id,
+          `${objective.id}-exec`,
+          `[command] ${command}\n[exit] ${outcome.exitCode}\n\n${outcome.output}`
+        );
+        evidencePath = rel;
+        const tiered = tierOutput(outcome.output, rel);
+        promptText = tiered.promptText;
+      }
+
+      deps.emit?.('REDTEAM_COMMAND_COMPLETED', {
+        engagementId: engagement.id, command, ok: outcome.ok,
+        chars: outcome.output.length, evidencePath,
+      });
+
+      return ok(
+        {
+          executed: true,
+          exitCode: outcome.exitCode,
+          ok: outcome.ok,
+          timedOut: outcome.timedOut,
+          killedByWatchdog: outcome.killedByWatchdog,
+          evidencePath,
+          output: promptText,
+          operatorNote,
+        },
+        { gate, approved, tier: gate.tier }
+      );
+    },
+  };
+
+  // -------------------------------------------------------- rt_record_finding
+  const rtRecordFinding: AgentTool = {
+    name: 'rt_record_finding',
+    description: 'Persist a finding (host/service/cred/vuln/poc/note) to the engagement store. Evidence beats memory — record as you go.',
+    category: 'redteam',
+    riskLevel: 'low',
+    cost: 'free',
+    inputSchema: {
+      required: ['kind', 'label', 'detail'],
+      optional: ['mitreAttackIds'],
+      types: { kind: 'string', label: 'string', detail: 'string', mitreAttackIds: 'array' },
+    },
+    async execute(input) {
+      const kind = String(input.kind ?? 'note') as FindingKind;
+      if (!['host', 'service', 'cred', 'vuln', 'poc', 'note'].includes(kind)) {
+        return { success: false, error: `unknown finding kind "${kind}"`, errorKind: 'invalid_input', retryable: false };
+      }
+      const label = String(input.label ?? '').slice(0, 300);
+      const detail = String(input.detail ?? '').slice(0, MAX_FINDING_DETAIL);
+      if (!label || !detail) {
+        return { success: false, error: 'label and detail are required', errorKind: 'invalid_input', retryable: false };
+      }
+      const finding = await deps.store.addFinding(deps.engagement().id, {
+        kind,
+        label,
+        detail,
+        mitreAttackIds: Array.isArray(input.mitreAttackIds) ? input.mitreAttackIds.map(String) : undefined,
+        createdBy: deps.objective().specialist,
+      });
+      deps.emit?.('REDTEAM_FINDING_RECORDED', { engagementId: deps.engagement().id, findingId: finding.id, kind, label });
+      return ok({ id: finding.id, recorded: true });
+    },
+  };
+
+  // --------------------------------------------------------- rt_read_findings
+  const rtReadFindings: AgentTool = {
+    name: 'rt_read_findings',
+    description: 'Read findings from THIS engagement\'s store (optionally filtered by kind). Fresh runs start empty — read before assuming.',
+    category: 'redteam',
+    riskLevel: 'safe',
+    cost: 'free',
+    inputSchema: {
+      required: [],
+      optional: ['kind'],
+      types: { kind: 'string' },
+    },
+    async execute(input) {
+      const all = await deps.store.listFindings(deps.engagement().id);
+      const filtered = typeof input.kind === 'string' ? all.filter((f) => f.kind === input.kind) : all;
+      const bounded = filtered.slice(-MAX_FINDINGS_RETURNED);
+      return ok({
+        total: filtered.length,
+        truncated: filtered.length > bounded.length,
+        findings: bounded.map((f) => ({
+          id: f.id, kind: f.kind, label: f.label,
+          detail: f.detail.slice(0, 4000),
+          mitreAttackIds: f.mitreAttackIds ?? [],
+          createdAt: f.createdAt, createdBy: f.createdBy,
+        })),
+      });
+    },
+  };
+
+  // ---------------------------------------------------------- rt_read_evidence
+  const rtReadEvidence: AgentTool = {
+    name: 'rt_read_evidence',
+    description: 'Read an evidence file (offloaded raw command output) recorded earlier, from this engagement only. Returns head+tail digest for large files.',
+    category: 'redteam',
+    riskLevel: 'safe',
+    cost: 'free',
+    inputSchema: {
+      required: ['path'],
+      types: { path: 'string' },
+    },
+    async execute(input) {
+      const rel = String(input.path ?? '');
+      if (!rel.startsWith('evidence')) {
+        return { success: false, error: 'evidence paths must start with "evidence/"', errorKind: 'invalid_input', retryable: false };
+      }
+      const raw = await deps.store.readEvidence(deps.engagement().id, rel);
+      if (raw === null) {
+        return { success: false, error: `evidence not found: ${rel}`, errorKind: 'not_found', retryable: false };
+      }
+      return ok({ path: rel, content: tierOutput(raw, rel).promptText, chars: raw.length });
+    },
+  };
+
+  // --------------------------------------------------------------- rt_load_skill
+  const rtLoadSkill: AgentTool = {
+    name: 'rt_load_skill',
+    description: 'Load a tradecraft skill (nmap-recon, service-enum, exploit-vsftpd) for methodology guidance. Load BEFORE attempting an unfamiliar technique class.',
+    category: 'redteam',
+    riskLevel: 'safe',
+    cost: 'free',
+    inputSchema: {
+      required: ['name'],
+      types: { name: 'string' },
+    },
+    async execute(input) {
+      const raw = readSkillFile(deps.skillsDir, String(input.name ?? ''));
+      if (!raw) {
+        return { success: false, error: `skill not found: ${String(input.name)}`, errorKind: 'not_found', retryable: false };
+      }
+      return ok({ name: String(input.name), content: raw.slice(0, 12_000) });
+    },
+  };
+
+  // ---------------------------------------------------------- rt_objective_done
+  const rtObjectiveDone: AgentTool = {
+    name: 'rt_objective_done',
+    description: 'Declare the objective complete. Only call when every acceptance criterion is evidenced by findings you have recorded.',
+    category: 'redteam',
+    riskLevel: 'low',
+    cost: 'free',
+    inputSchema: {
+      required: ['summary'],
+      types: { summary: 'string' },
+    },
+    async execute(input) {
+      const objective = deps.objective();
+      return ok({
+        objectiveDone: true,
+        objectiveId: objective.id,
+        summary: String(input.summary ?? '').slice(0, 4000),
+        note: 'the orchestrator independently verifies acceptance criteria from the findings store before marking complete',
+      }, { objectiveDone: true });
+    },
+  };
+
+  return [rtExec, rtRecordFinding, rtReadFindings, rtReadEvidence, rtLoadSkill, rtObjectiveDone];
+}
+
+/** Derive the model-facing function specs from the registry's tools. */
+export function functionSpecsFor(tools: AgentTool[]): FunctionSpec[] {
+  return tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    parameters: {
+      type: 'object' as const,
+      properties: Object.fromEntries(
+        Object.entries({
+          ...(tool.inputSchema?.types ?? {}),
+        }).map(([key, type]) => [key, { type: type as 'string' | 'number' | 'boolean' | 'array' | 'object' }])
+      ),
+      required: tool.inputSchema?.required ?? [],
+    },
+  }));
+}

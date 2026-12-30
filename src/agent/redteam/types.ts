@@ -286,6 +286,12 @@ export interface ExecutorBridge {
   /** True when the executor can actually run commands right now. */
   healthCheck(): Promise<boolean>;
   run(req: ExecRequest): Promise<ExecOutcome>;
+  /**
+   * Emergency stop: kill every in-flight command immediately.
+   * Returns the number of commands killed. Optional — executors that cannot
+   * track in-flight children may omit it (the plane degrades to pause-only).
+   */
+  killAll?(): Promise<number>;
 }
 
 // ---------------------------------------------------------------------------

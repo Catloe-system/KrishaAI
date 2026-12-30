@@ -33,12 +33,14 @@ import { WslSandboxExecutor } from '../agent/redteam/executor/sandboxExecutor';
 import { QueuedApprovalAuthority } from '../agent/redteam/guardrails/hitl';
 import { defaultStoreRoot } from '../agent/redteam/store/engagementStore';
 
+// Module-scoped so the emergency-stop hook below can reach the plane even
+// though it is constructed lazily inside the router factory.
+let plane: RedTeamPlane | null = null;
+const authority = new QueuedApprovalAuthority();
+const executor = new WslSandboxExecutor();
+
 export function createRedTeamRouter(): Router {
   const router = Router();
-
-  const authority = new QueuedApprovalAuthority();
-  const executor = new WslSandboxExecutor();
-  let plane: RedTeamPlane | null = null;
 
   // The plane is lazy: a missing GEMINI_API_KEY must not crash server
   // startup for every other feature. Red-team routes report the failure.
@@ -170,4 +172,22 @@ export function createRedTeamRouter(): Router {
   });
 
   return router;
+}
+
+/**
+ * Emergency-stop hook — called by server.ts the moment the operator arms
+ * the safety stop (POST /api/safety/stop/activate; tray Ctrl+Alt+X).
+ * Pauses every ACTIVE engagement, drains pending HITL approvals (deny),
+ * kills all in-flight sandbox commands. Returns null when the red-team
+ * plane was never constructed (no engagements could exist).
+ */
+export async function redteamEmergencyStop(): Promise<{
+  engaged: boolean;
+  pausedEngagements: string[];
+  killedCommands: number;
+  drainedApprovals: boolean;
+} | null> {
+  if (!plane) return null;
+  const summary = await plane.emergencyStop();
+  return { engaged: true, ...summary };
 }

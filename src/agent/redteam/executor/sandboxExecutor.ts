@@ -39,6 +39,8 @@ const DEFAULTS: Required<Omit<WslSandboxOptions, 'launcher'>> = {
 export class WslSandboxExecutor implements ExecutorBridge {
   readonly name = 'wsl2-kali';
   private opts: Required<Omit<WslSandboxOptions, 'launcher'>> & { launcher: { bin: string; baseArgs: string[] } };
+  /** In-flight children, tracked for emergency stop (killAll). */
+  private active = new Set<ReturnType<typeof spawn>>();
 
   constructor(options: WslSandboxOptions = {}) {
     const isWindows = process.platform === 'win32';
@@ -51,6 +53,14 @@ export class WslSandboxExecutor implements ExecutorBridge {
           ? { bin: 'wsl.exe', baseArgs: ['-d', options.distro ?? DEFAULTS.distro, '--'] }
           : { bin: 'wsl', baseArgs: ['-d', options.distro ?? DEFAULTS.distro, '--'] }),
     };
+  }
+
+  /** Emergency stop: SIGKILL every in-flight command, return how many died. */
+  async killAll(): Promise<number> {
+    const children = Array.from(this.active);
+    for (const child of children) killTree(child);
+    this.active.clear();
+    return children.length;
   }
 
   async healthCheck(): Promise<boolean> {
@@ -78,6 +88,12 @@ export class WslSandboxExecutor implements ExecutorBridge {
         // Deliberately minimal env — nothing flows into the sandbox.
         env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
       });
+      this.active.add(child);
+      const forget = (): void => {
+        this.active.delete(child);
+      };
+      child.on('close', forget);
+      child.on('error', forget);
 
       let output = '';
       let killed = false;

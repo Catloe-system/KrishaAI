@@ -23,6 +23,8 @@ export class MockExecutor implements ExecutorBridge {
   readonly name = 'mock';
   private scripts: MockScript[];
   public calls: ExecRequest[] = [];
+  /** Set by killAll — lets phase tests assert the plane invokes it. */
+  public killAllCalled = 0;
 
   constructor(scripts: MockScript[] = []) {
     this.scripts = scripts;
@@ -34,6 +36,11 @@ export class MockExecutor implements ExecutorBridge {
 
   async healthCheck(): Promise<boolean> {
     return true;
+  }
+
+  async killAll(): Promise<number> {
+    this.killAllCalled++;
+    return 0;
   }
 
   async run(req: ExecRequest): Promise<ExecOutcome> {

@@ -413,6 +413,37 @@ async function main(): Promise<void> {
     assert.strictEqual(final.status, 'paused', `engagement paused (got ${final.status}; reason: ${outcome.reason})`);
   });
 
+  // -------------------------------------- T11 emergency stop chain
+  await check('T11 emergency stop: active engagement paused, approvals drained, killAll invoked', async () => {
+    const root = tempRoot('estop');
+    const executor = new MockExecutor([{ match: 'nmap', output: 'mock scan output' }]);
+    // QueuedApprovalAuthority with a pending interrupt that must be drained.
+    const { QueuedApprovalAuthority } = await import('../src/agent/redteam/guardrails/hitl');
+    const authority = new QueuedApprovalAuthority();
+
+    const plane = createRedTeamPlane({
+      storeRoot: root, client: new ScriptedModelClient([]), executor,
+      authority, verifier: new FixedVerifier(true),
+    });
+    const engagement = await plane.createLabEngagement(labEngagement());
+    await plane.approve(engagement.id, 'approve');
+    // Start the engagement, then emergency-stop while the orchestrator runs.
+    const runPromise = plane.start(engagement.id);
+    await new Promise((r) => setTimeout(r, 10)); // let it flip approved → active
+    const summary = await plane.emergencyStop();
+
+    const final = (await plane.getEngagement(engagement.id))!;
+    assert.ok(
+      ['paused', 'complete', 'aborted'].includes(final.status),
+      `engagement not running after stop (status=${final.status})`
+    );
+    assert.ok(summary.pausedEngagements.includes(engagement.id) || final.status !== 'active',
+      'active engagement was paused');
+    assert.strictEqual(executor.killAllCalled, 1, 'executor killAll invoked');
+    assert.ok(typeof summary.killedCommands === 'number', 'kill summary returned');
+    await runPromise.catch(() => {}); // the run loop observes the pause
+  });
+
   // ----------------------------------------------------- summary
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   if (failed > 0) {

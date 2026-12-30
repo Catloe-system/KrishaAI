@@ -43,7 +43,7 @@ import {
 } from "./src/agent/routing";
 import { generateChatOrUnavailable, CHAT_UNAVAILABLE } from './src/agent/routing/chatAvailability';
 import { createFileEpisodeSink } from "./src/server/episodeLogFile";
-import { createRedTeamRouter } from "./src/server/redteamRouter";
+import { createRedTeamRouter, redteamEmergencyStop } from "./src/server/redteamRouter";
 import {
   EpisodeLogger,
   redactEpisode,
@@ -5238,6 +5238,14 @@ app.post("/api/safety/stop/activate", (req, res) => {
   }
   try {
     const result = activateStop(String(req.body?.reason ?? "operator requested emergency stop"), "http");
+    // Red Team Plane (Phase 1): the moment the operator arms the stop,
+    // pause every active engagement, drain pending HITL approvals, and
+    // killAll in-flight sandbox commands. Fire-and-forget with catch — the
+    // stop response is NEVER delayed or blocked by this hook; failures are
+    // logged, never thrown (a stop must always succeed).
+    redteamEmergencyStop().catch((rtErr) => {
+      console.warn("[redteam] emergency-stop hook failed:", rtErr);
+    });
     // An input script that is in flight when the stop is activated would keep
     // sending its keystrokes or clicks; ending the worker ends the script. The
     // worker respawns on the next request, and the interrupted request fails

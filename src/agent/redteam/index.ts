@@ -76,6 +76,13 @@ export interface RedTeamPlane {
   resume(id: string): Promise<{ ran: boolean; status: Engagement['status']; reason: string }>;
   abort(id: string): Promise<Engagement | null>;
 
+  /**
+   * Emergency stop (wired to Ctrl+Alt+X / POST /api/safety/stop/activate):
+   * pause every ACTIVE engagement, drain pending HITL approvals (fail-closed
+   * deny), and killAll any in-flight sandbox commands. Returns the summary.
+   */
+  emergencyStop(): Promise<{ pausedEngagements: string[]; killedCommands: number; drainedApprovals: boolean }>;
+
   findings(id: string): Promise<Finding[]>;
   runs(id: string): Promise<RunRecord[]>;
 }
@@ -159,6 +166,31 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
       return orchestrator.runEngagement(id);
     },
     abort: (id) => orchestrator.abort(id),
+
+    emergencyStop: async () => {
+      // 1. Pause every ACTIVE engagement (orchestrator stops dispatching;
+      //    in-flight specialist turns wind down at their next gate check).
+      const engagements = await store.list();
+      const paused: string[] = [];
+      for (const e of engagements) {
+        if (e.status === 'active') {
+          await orchestrator.pause(e.id);
+          paused.push(e.id);
+        }
+      }
+      // 2. Drain pending HITL interrupts — fail-closed deny. Only queued
+      //    authorities can drain; inline authorities are test-only.
+      const maybeQueue = authority as unknown as { drain?: (decision?: 'approve' | 'deny' | 'abort') => void };
+      let drained = false;
+      if (typeof maybeQueue.drain === 'function') {
+        maybeQueue.drain('deny');
+        drained = true;
+      }
+      // 3. Kill every in-flight sandbox command (executor-tracked children).
+      const killed = executor.killAll ? await executor.killAll() : 0;
+      emit?.('REDTEAM_EMERGENCY_STOP', { pausedEngagements: paused, killedCommands: killed, drainedApprovals: drained });
+      return { pausedEngagements: paused, killedCommands: killed, drainedApprovals: drained };
+    },
 
     findings: (id) => store.listFindings(id),
     runs: (id) => store.listRuns(id),

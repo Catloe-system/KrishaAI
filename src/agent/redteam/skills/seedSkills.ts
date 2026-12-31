@@ -81,6 +81,9 @@ Method:
 4. On success, record a PoC finding that states EXACTLY what was run and
    what came back. Do not install persistence, do not pivot, do not
    exfiltrate anything — acceptance is the demonstrated command execution.
+5. In the VIRTUAL RANGE, use the range tool instead of metasploit:
+   vexploit vsftpd-backdoor <host> <ftp_port> "<command>"
+   (it performs the same USER ':)' arm + backdoor command execution).
 
 If the operator denies an attempt, conclude and report — never work around.
 `,

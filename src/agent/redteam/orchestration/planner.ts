@@ -60,7 +60,7 @@ export function createLabEngagementDraft(input: PlannerInput): Engagement {
     objective(
       'recon-initial', 'INITIAL_ACCESS',
       'Full reconnaissance of the lab target range',
-      `Enumerate the approved target range (${targets.join(', ')}). Record every live host, open port and service version as findings. Load the nmap-recon skill first.`,
+      `Enumerate the approved target range (${targets.join(', ')}). Record every live host, open port and service version as findings. Load the nmap-recon skill first; if nmap is unavailable in this environment, load the environment's own recon skill (e.g. virtual-range) and use ITS tools — never assume a tool exists. Check with rt_load_skill and adapt.`,
       'scout',
       ['T1595.002'],
       [],

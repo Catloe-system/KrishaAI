@@ -140,6 +140,21 @@ export class RedTeamOrchestrator {
     }
     if (toBlock.length > 0) await this.deps.store.save(engagement);
 
+    // Un-block recovery (found in live testing): a dependency that failed
+    // earlier may have been re-run and completed — blocked objectives whose
+    // deps are all complete now return to pending instead of rotting.
+    const byIdNow = new Map(engagement.objectives.map((o) => [o.id, o]));
+    let unblocked = false;
+    for (const o of engagement.objectives) {
+      if (o.state === 'blocked' && o.dependsOn.length > 0 && o.dependsOn.every((d) => byIdNow.get(d)?.state === 'complete')) {
+        const index = engagement.objectives.findIndex((x) => x.id === o.id);
+        engagement.objectives[index] = { ...o, state: 'pending', stateNote: `${o.stateNote ?? ''} (unblocked: dependencies recovered)`.trim() };
+        unblocked = true;
+        this.deps.emit?.('REDTEAM_OBJECTIVE_UNBLOCKED', { engagementId, objectiveId: o.id });
+      }
+    }
+    if (unblocked) await this.deps.store.save(engagement);
+
     const ready = readyObjectives(engagement.objectives);
     if (ready.length === 0) {
       const terminal = engagementTerminal(engagement);
@@ -231,8 +246,25 @@ export class RedTeamOrchestrator {
   /**
    * Run the engagement to its next resting point: a terminal state, a
    * pause, or no ready objectives. Bounded by MAX_ADVANCES.
+   *
+   * Crash recovery (found in live testing): objectives left 'in_progress'
+   * by an interrupted process are re-pended on the next run — state lives
+   * on disk precisely so that a dead run doesn't strand the plan.
    */
   async runEngagement(engagementId: string): Promise<AdvanceOutcome> {
+    const stale = await this.deps.store.get(engagementId);
+    if (stale) {
+      let recovered = false;
+      for (const o of stale.objectives) {
+        if (o.state === 'in_progress') {
+          const i = stale.objectives.findIndex((x) => x.id === o.id);
+          stale.objectives[i] = { ...o, state: 'pending', stateNote: `${o.stateNote ?? ''} (recovered after interruption)`.trim() };
+          recovered = true;
+        }
+      }
+      if (recovered) await this.deps.store.save(stale);
+    }
+
     let last: AdvanceOutcome = { ran: false, status: 'active', reason: 'no advances made' };
     for (let i = 0; i < MAX_ADVANCES; i++) {
       last = await this.advance(engagementId);

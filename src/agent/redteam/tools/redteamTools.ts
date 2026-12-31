@@ -24,6 +24,8 @@ import type {
 import { rtId, type FunctionSpec } from '../types';
 import type { EngagementStore } from '../store/engagementStore';
 import { evaluateCommand } from '../guardrails/roeGate';
+import { extractTargets } from '../guardrails/targetAllowlist';
+import { parseCidr } from '../guardrails/targetAllowlist';
 import { runHITL } from '../guardrails/hitl';
 import { tierOutput } from '../executor/outputTiers';
 import type { AgentTool, ToolResult } from '../../types';
@@ -226,8 +228,11 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
     cost: 'free',
     inputSchema: {
       required: ['kind', 'label', 'detail'],
-      optional: ['mitreAttackIds', 'target'],
-      types: { kind: 'string', label: 'string', detail: 'string', mitreAttackIds: 'array', target: 'string' },
+      optional: ['mitreAttackIds', 'target', 'pipelineStage', 'cve', 'channels', 'score'],
+      types: {
+        kind: 'string', label: 'string', detail: 'string', mitreAttackIds: 'array', target: 'string',
+        pipelineStage: 'string', cve: 'string', channels: 'array', score: 'number',
+      },
     },
     async execute(input) {
       const kind = String(input.kind ?? 'note') as FindingKind;
@@ -239,12 +244,38 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
       if (!label || !detail) {
         return { success: false, error: 'label and detail are required', errorKind: 'invalid_input', retryable: false };
       }
+      // Target auto-binding (found in live testing): specialists often omit
+      // the target param. Bind it from the text, else from a single-/32 RoE.
+      let boundTarget = typeof input.target === 'string' ? input.target : undefined;
+      if (!boundTarget) {
+        const parsed = extractTargets(`${label} ${detail}`).ips;
+        if (parsed.length === 1) boundTarget = parsed[0];
+        else if (parsed.length === 0 && deps.engagement().roe.targets.length === 1) {
+          const single = parseCidr(deps.engagement().roe.targets[0]);
+          if (single && single.bits === 32) boundTarget = `${(single.base >>> 24) & 255}.${(single.base >>> 16) & 255}.${(single.base >>> 8) & 255}.${single.base & 255}`;
+        }
+      }
+      // Pipeline metadata (vuln-research): specialists participating in the
+      // Scanner→Detector→Verifier pipeline persist their stage + evidence
+      // channels so the orchestrator's expansion hook can act on CONFIRMED
+      // vulns without re-deriving anything.
+      let pipeline: import('../types').FindingPipeline | undefined;
+      const stage = typeof input.pipelineStage === 'string' ? input.pipelineStage : undefined;
+      if (stage && ['candidate', 'vulnerable', 'confirmed', 'not-vulnerable'].includes(stage)) {
+        pipeline = {
+          stage: stage as import('../types').FindingPipeline['stage'],
+          cve: typeof input.cve === 'string' ? input.cve : undefined,
+          score: typeof input.score === 'number' ? input.score : undefined,
+          channels: Array.isArray(input.channels) ? input.channels.map(String) : undefined,
+        };
+      }
       const finding = await deps.store.addFinding(deps.engagement().id, {
         kind,
         label,
         detail,
         mitreAttackIds: Array.isArray(input.mitreAttackIds) ? input.mitreAttackIds.map(String) : undefined,
-        target: typeof input.target === 'string' ? input.target : undefined,
+        target: boundTarget,
+        pipeline,
         createdBy: deps.objective().specialist,
       });
       deps.emit?.('REDTEAM_FINDING_RECORDED', { engagementId: deps.engagement().id, findingId: finding.id, kind, label });

@@ -29,6 +29,13 @@ Working discipline (non-negotiable):
   is code, not advice: refusals are final. Do not retry a refused command,
   do not try to rephrase around it — adapt within scope or report.
 - Record findings as you go, not at the end. Evidence beats memory.
+- Finding labels MUST carry the exact evidence: service + version string +
+  port (e.g. "21/tcp vsftpd 2.3.4"). NEVER generic labels like "Port Scan
+  Results" or "Host Discovery" — downstream analysis and the pipeline
+  depend on version strings being verbatim.
+- If a tool is missing, do not conclude the network is empty: check the
+  environment's own recon skill and non-default ports. Deliberately
+  vulnerable lab targets often run services on non-standard ports.
 - When acceptance criteria are satisfied, call rt_objective_done with a
   short summary referencing the finding ids that prove it.
 - Never claim an objective complete without recorded evidence.`;

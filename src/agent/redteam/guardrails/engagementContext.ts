@@ -33,7 +33,10 @@ export function objectiveSlice(objective: Objective): string {
     `MITRE ATT&CK: ${objective.mitreAttackIds.join(', ') || 'n/a'}`,
     `Acceptance criteria (all must be evidenced in findings):`,
     ...objective.acceptanceCriteria.map((c) => `- ${c}`),
-  ].join('\n');
+    // Operator redirects (HITL notes) are visible here — an operator note
+    // like "fetch the missing version first" MUST reach every iteration.
+    objective.stateNote ? `OPERATOR NOTE (from the last attempt): ${objective.stateNote}` : '',
+  ].filter(Boolean).join('\n');
 }
 
 /**

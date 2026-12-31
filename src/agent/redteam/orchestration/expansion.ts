@@ -25,6 +25,10 @@ export interface InjectedObjective extends Objective {
  * Build exploit objectives from CONFIRMED vuln findings. Skips:
  *   - findings whose target is no longer in the RoE allowlist (fail-safe)
  *   - findings already covered by an existing objective (no dupes)
+ *
+ * SIDE EFFECT (intentional): every REPORT-phase objective is re-chained to
+ * also depend on the injected exploit objectives — the report must reflect
+ * what the exploits found, never race ahead of them.
  */
 export function expandAfterVulnResearch(engagement: Engagement, findings: Finding[]): InjectedObjective[] {
   const allow = buildAllowlist(engagement.roe.targets);
@@ -58,6 +62,14 @@ export function expandAfterVulnResearch(engagement: Engagement, findings: Findin
       maxSpecialistRuns: 2,
       runsConsumed: 0,
     });
+  }
+
+  if (injected.length > 0) {
+    for (const o of engagement.objectives) {
+      if (o.phase === 'REPORT' && !o.dependsOn.includes(injected[0].id)) {
+        o.dependsOn = [...o.dependsOn, ...injected.map((i) => i.id)];
+      }
+    }
   }
   return injected;
 }

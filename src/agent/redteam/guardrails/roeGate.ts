@@ -33,16 +33,20 @@ export interface ToolCategoryRule {
 }
 
 export const TOOL_CATEGORIES: ToolCategoryRule[] = [
-  { category: 'recon-network', matchers: ['nmap', 'masscan', 'rustscan'], baseTier: 0, readOnly: true },
+  { category: 'recon-network', matchers: ['nmap', 'masscan', 'rustscan', 'vscan'], baseTier: 0, readOnly: true },
   { category: 'recon-service', matchers: ['enum4linux', 'nikto', 'smbclient -L', 'showmount', 'rpcclient', 'snmpwalk'], baseTier: 0, readOnly: true },
   { category: 'recon-web', matchers: ['gobuster', 'dirb', 'feroxbuster', 'whatweb', 'curl', 'wget'], baseTier: 0, readOnly: true },
   { category: 'recon-dns', matchers: ['dig', 'nslookup', 'host '], baseTier: 0, readOnly: true },
   { category: 'local-utility', matchers: ['ls', 'cat ', 'head', 'tail', 'grep', 'wc ', 'date', 'whoami', 'uname'], baseTier: 0, readOnly: true },
-  { category: 'exploit-web', matchers: ['sqlmap', 'commix'], baseTier: 2, readOnly: false },
+  { category: 'exploit-web', matchers: ['sqlmap', 'commix', 'vexploit'], baseTier: 2, readOnly: false },
   { category: 'exploit-network', matchers: ['msfconsole', 'msfvenom', 'metasploit', 'searchsploit -x', 'exploit/'], baseTier: 2, readOnly: false },
   { category: 'bruteforce', matchers: ['hydra', 'medusa', 'john ', 'hashcat', 'crackmapexec', 'nxc '], baseTier: 2, readOnly: false },
   { category: 'cred-ops', matchers: ['impacket', 'secretsdump', 'GetNPUsers', 'getst', 'mimikatz'], baseTier: 2, readOnly: false },
 ];
+// NOTE: 'vscan'/'vexploit' are the VIRTUAL RANGE tools (scripts/virtual-range*):
+// a Python TCP/banner scanner and a controlled backdoor-interaction PoC for the
+// sandbox-hosted lab. Same gate discipline — vscan is Tier 0 read-only,
+// vexploit is Tier 2 state-changing.
 
 // ---------------------------------------------------------------------------
 // Restriction → hard-blocked pattern map (RoE.restrictions)

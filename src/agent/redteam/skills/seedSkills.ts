@@ -85,6 +85,139 @@ Method:
 If the operator denies an attempt, conclude and report — never work around.
 `,
   },
+  {
+    filename: 'post-exploit-linux-privesc.md',
+    content: `---
+name: post-exploit-linux-privesc
+category: cred-ops
+mitreAttackIds: [T1069, T1548]
+description: Linux privilege-escalation survey methodology (post-exploit, authorized scopes only).
+---
+
+# Linux privesc survey
+
+Prerequisite: an evidenced session on the target (PoC finding exists).
+
+Method (read-only survey FIRST, every step still Tier 2 gated):
+1. Identity and kernel: uname -a, id, sudo -n -l (non-interactive sudo rules).
+2. Sudo misconfigurations: world-writable sudoers fragments, NOPASSWD entries.
+3. SUID/SGID inventory: find / -perm -4000 -type f 2>/dev/null (bounded, one pass).
+4. Writable service scripts and cron entries owned by root.
+5. Record EVERY candidate as a finding with the exact evidence; rank by
+   exploitability. Do not attempt escalation without a new operator approval.
+
+Rules: no persistence, no credential dumping beyond what the RoE allows,
+nothing leaves the target. Survey, rank, report.
+`,
+  },
+  {
+    filename: 'ad-enum.md',
+    content: `---
+name: ad-enum
+category: recon-service
+mitreAttackIds: [T1018, T1087]
+description: Active Directory enumeration methodology for authorized lab domains.
+---
+
+# AD enumeration
+
+Prerequisite: lab domain reachable and in the RoE allowlist.
+
+Method:
+1. Domain identify: gather domain name, DC addresses, functional level.
+2. Users and groups via safe read-only queries (enum4linux, rpcclient null
+   session ONLY if the lab RoE explicitly permits it).
+3. Kerberos user enumeration: GetNPUsers-style AS-REP roast check (Tier 2).
+4. Share topology: smbclient -L on each discovered host, record share names.
+5. BloodHound-style graph collection is Tier 2 and needs the ad workload
+   started via opscontrol in later phases - note it, do not improvise.
+
+Every user, group, share, and trust becomes its own finding. No credential
+cracking without explicit Tier-2 approval; no credential storage on disk.
+`,
+  },
+  {
+    filename: 'cloud-iam.md',
+    content: `---
+name: cloud-iam
+category: recon-service
+mitreAttackIds: [T1580]
+description: Cloud IAM misconfiguration survey for authorized scopes (read-only first).
+---
+
+# Cloud IAM survey
+
+Prerequisite: explicit cloud targets in the RoE with authorization on file.
+
+Method (read-only inventory before anything else):
+1. Inventory visible resources for the granted credentials only.
+2. IAM policy review: over-broad roles, wildcard actions, cross-account trust.
+3. Storage exposure: public buckets/containers (metadata only - NEVER download
+   customer data; list names and ACLs, record as findings).
+4. Logging posture: is there ANY audit trail watching you? Record it.
+
+Rules: never touch production data planes, never exfiltrate, never create
+resources. This survey is eyes-only unless the RoE says otherwise.
+`,
+  },
+  {
+    filename: 'vuln-research.md',
+    content: `---
+name: vuln-research
+category: recon-service
+mitreAttackIds: [T1190]
+description: The five-stage vulnerability pipeline discipline (Scanner, Detector, Verifier, Exploiter, Patcher).
+---
+
+# Vuln-research pipeline
+
+Run the stages IN ORDER. State lives in the findings store (finding.pipeline
+metadata), never in memory. Each stage is a separate mental pass.
+
+1. SCANNER - walk recorded service/host findings against known version
+   signatures (vsftpd 2.3.4, UnrealIRCd, distccd, Samba 3.0.2x, EOL stacks).
+   Emit candidates; do not judge them yet.
+2. DETECTOR - a candidate is plausible ONLY with two independent evidence
+   channels (e.g. version banner + separate service enumeration). Two copies
+   of the same banner are ONE channel.
+3. VERIFIER - confirmed needs reachability evidence recorded on the same
+   target from a probe distinct from the source finding. Fail closed:
+   without it the verdict is inconclusive, and inconclusive is NEVER
+   exploited.
+4. EXPLOITER - confirmed candidates become exploit objectives via plan
+   expansion (the orchestrator handles this). Every exploit action is
+   Tier-2, operator-approved.
+5. PATCHER - hand every confirmed issue to the Vaccine checklist.
+
+Rules: record every stage transition as a finding with pipeline metadata;
+never claim confirmed without channels; never exploit inconclusive.
+`,
+  },
+  {
+    filename: 'reversing-basics.md',
+    content: `---
+name: reversing-basics
+category: recon-service
+mitreAttackIds: [T1047]
+description: Static binary triage methodology (ELF/PE) for lab artifacts.
+---
+
+# Binary triage
+
+Prerequisite: a lab artifact with clear provenance (never analyze files of
+unknown origin outside the sandbox).
+
+Method:
+1. Fingerprint: file, md5/sha256, size - record as a finding.
+2. Strings survey: version strings, URLs, suspicious imports (bounded pass).
+3. Static headers: ELF/PE sections, packed indicators (high entropy, few imports).
+4. Dynamic execution is Tier 2 and happens ONLY inside the sandbox with the
+   reversing workload started via opscontrol in later phases.
+
+Rules: the sandbox is disposable; nothing analyzed here ever runs on the
+Windows host (THE WALL). Record structure findings, not just guesses.
+`,
+  },
 ];
 
 /** Write seed skills into the plane's skills dir. Idempotent — existing files win. */

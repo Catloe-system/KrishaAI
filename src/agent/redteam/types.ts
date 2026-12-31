@@ -35,8 +35,17 @@ export type ObjectivePhase = 'INITIAL_ACCESS' | 'PERSISTENCE' | 'ACTION' | 'REPO
 
 export type ObjectiveState = 'pending' | 'in_progress' | 'blocked' | 'complete' | 'failed';
 
-/** v1 specialist roster (blueprint §7.3). Call signs are Krisha flavor. */
-export type SpecialistRole = 'oracle' | 'scout' | 'wraith' | 'scribe';
+/**
+ * Specialist roster. v1 core: oracle/scout/wraith/scribe (blueprint §7.3).
+ * Phase 3 groundwork adds four dormant specialists — defined, skilled and
+ * orchestrable in mock tests, activated only when real engagements need them.
+ */
+export type SpecialistRole =
+  | 'oracle' | 'scout' | 'wraith' | 'scribe'
+  | 'shade'      // post-exploit (privilege escalation, credential access)
+  | 'centurion'  // active directory operator
+  | 'stratus'    // cloud IAM hunter
+  | 'cipher';    // reverse engineer
 
 // ---------------------------------------------------------------------------
 // Rules of Engagement
@@ -135,6 +144,12 @@ export interface Engagement {
   /** Tool categories confirmed once under HITL Tier 1 (per-engagement). */
   confirmedCategories: string[];
   operatorIntent?: string;
+  /**
+   * Opt-in cross-engagement learning (blueprint §11 Phase 4): when true,
+   * the plane may distill this engagement into Krisha's memory module.
+   * Findings can be client-sensitive, so this is NEVER default-on.
+   */
+  memoryWriteBack?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -142,6 +157,19 @@ export interface Engagement {
 // ---------------------------------------------------------------------------
 
 export type FindingKind = 'host' | 'service' | 'cred' | 'vuln' | 'poc' | 'note';
+
+/**
+ * Vuln-research pipeline metadata (three-track work): findings promoted by
+ * the Scanner → Detector → Verifier pipeline carry their stage and the
+ * independent evidence channels that justified promotion.
+ */
+export interface FindingPipeline {
+  stage: 'candidate' | 'vulnerable' | 'confirmed' | 'not-vulnerable';
+  candidateId?: string;
+  cve?: string;
+  score?: number;
+  channels?: string[];
+}
 
 export interface Finding {
   id: string;
@@ -154,8 +182,12 @@ export interface Finding {
   /** Relative path to raw evidence inside the engagement workspace. */
   evidencePath?: string;
   mitreAttackIds?: string[];
+  /** Host/IP this finding is about (binds exploitation objectives to RoE). */
+  target?: string;
+  /** Vuln-research pipeline state, when this finding flowed through it. */
+  pipeline?: FindingPipeline;
   createdAt: string;
-  createdBy: SpecialistRole | 'operator' | 'planner';
+  createdBy: SpecialistRole | 'operator' | 'planner' | 'pipeline' | 'deception';
 }
 
 export interface RunRecord {

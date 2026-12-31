@@ -85,6 +85,13 @@ export interface OrchestratorDeps {
   authority: ApprovalAuthority;
   executor: ExecutorBridge;
   emit?: (name: string, payload?: unknown) => void;
+  /**
+   * Dynamic objective injection (Decepticon `objective_expand` port): after
+   * an objective completes, the hook may return NEW objectives to append to
+   * the plan (e.g. exploit objectives for confirmed vulns). Injected
+   * objectives are validated + deduped; a throwing hook never breaks the run.
+   */
+  expansionHook?: (engagement: Engagement, completed: Objective) => Promise<Objective[]>;
 }
 
 export interface AdvanceOutcome {
@@ -188,6 +195,23 @@ export class RedTeamOrchestrator {
     if (verified) {
       engagement.objectives[index] = completeObjective(fresh, evidence);
       this.deps.emit?.('REDTEAM_OBJECTIVE_COMPLETE', { engagementId, objectiveId: objective.id, evidence });
+      // Plan expansion: the plan she starts with is not the plan she
+      // finishes with. Throwing hooks are contained; novel ids only.
+      if (this.deps.expansionHook) {
+        try {
+          const injected = await this.deps.expansionHook(engagement, engagement.objectives[index]);
+          if (injected.length > 0) {
+            const ids = new Set(engagement.objectives.map((o) => o.id));
+            const novel = injected.filter((o) => !ids.has(o.id));
+            if (novel.length > 0) {
+              engagement.objectives.push(...novel);
+              this.deps.emit?.('REDTEAM_PLAN_EXPANDED', { engagementId, after: objective.id, injected: novel.map((o) => o.id) });
+            }
+          }
+        } catch (err) {
+          this.deps.emit?.('REDTEAM_PLAN_EXPANSION_FAILED', { engagementId, objectiveId: objective.id, error: String(err) });
+        }
+      }
     } else if (fresh.runsConsumed >= fresh.maxSpecialistRuns) {
       engagement.objectives[index] = failObjective(fresh, evidence || 'acceptance not verified and budget exhausted');
       this.deps.emit?.('REDTEAM_OBJECTIVE_FAILED', { engagementId, objectiveId: objective.id, reason: evidence });

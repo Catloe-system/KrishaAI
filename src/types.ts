@@ -294,4 +294,6 @@ export type ActiveModal =
   | 'habits'
   | 'reminders'
   | 'arcade'
-  | 'screen_vision';
+  | 'screen_vision'
+  // Red Team Plane console (Phase 2): engagement OPPLAN/findings/approvals.
+  | 'redteam';

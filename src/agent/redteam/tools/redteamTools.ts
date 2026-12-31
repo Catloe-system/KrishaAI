@@ -226,8 +226,8 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
     cost: 'free',
     inputSchema: {
       required: ['kind', 'label', 'detail'],
-      optional: ['mitreAttackIds'],
-      types: { kind: 'string', label: 'string', detail: 'string', mitreAttackIds: 'array' },
+      optional: ['mitreAttackIds', 'target'],
+      types: { kind: 'string', label: 'string', detail: 'string', mitreAttackIds: 'array', target: 'string' },
     },
     async execute(input) {
       const kind = String(input.kind ?? 'note') as FindingKind;
@@ -244,6 +244,7 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
         label,
         detail,
         mitreAttackIds: Array.isArray(input.mitreAttackIds) ? input.mitreAttackIds.map(String) : undefined,
+        target: typeof input.target === 'string' ? input.target : undefined,
         createdBy: deps.objective().specialist,
       });
       deps.emit?.('REDTEAM_FINDING_RECORDED', { engagementId: deps.engagement().id, findingId: finding.id, kind, label });

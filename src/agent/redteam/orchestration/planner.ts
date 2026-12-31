@@ -26,6 +26,8 @@ export interface PlannerInput {
   successCriteria?: string[];
   /** Non-lab scope requires authorization BEFORE approval. */
   authorization?: RoEAuthorization;
+  /** Opt-in cross-engagement learning (Phase 4, blueprint §11). NEVER default-on. */
+  memoryWriteBack?: boolean;
   /** Extra objectives (validated; ids must be kebab-case and unique). */
   extraObjectives?: Partial<Objective>[];
 }
@@ -122,6 +124,7 @@ export function createLabEngagementDraft(input: PlannerInput): Engagement {
     objectives,
     confirmedCategories: [],
     operatorIntent: input.intent,
+    memoryWriteBack: input.memoryWriteBack === true ? true : undefined,
   };
 }
 
@@ -130,5 +133,63 @@ export function createAuthorizedEngagementDraft(input: PlannerInput & { authoriz
   const draft = createLabEngagementDraft({ ...input, authorization: undefined });
   draft.roe.lab = false;
   draft.roe.authorization = input.authorization;
+  return draft;
+}
+
+/**
+ * The Phase 2 lab demo (blueprint §11): recon → vsftpd backdoor PoC →
+ * report. Every Wraith command is Tier-2 (operator confirms each one), so
+ * this demo doubles as the HITL proof on a real target. Metasploitable 2
+ * only — the RoE defaults to the lab switch and the exploit objective is
+ * scoped to the seeded exploit-vsftpd skill.
+ */
+export function createVsftpdDemoDraft(targetIp: string): Engagement {
+  const draft = createLabEngagementDraft({
+    title: 'vsftpd backdoor demo (Metasploitable 2)',
+    intent: 'Phase 2 lab demo: demonstrate the full kill chain with operator approvals on every exploit action',
+    targets: [targetIp],
+    restrictionsNotes: ['Single lab VM demo - no persistence, no pivoting, command-execution proof only'],
+  });
+
+  // Rebuild objectives: recon -> exploit -> report with proper chaining.
+  draft.objectives = [
+    objective(
+      'recon-initial', 'INITIAL_ACCESS',
+      'Recon the demo VM',
+      `Enumerate ${targetIp}. Record host + service findings; confirm the vsftpd 2.3.4 service on 21/tcp with a version string. Load the nmap-recon skill first.`,
+      'scout',
+      ['T1595.002'],
+      [],
+      [
+        `Host finding recorded for ${targetIp}`,
+        'Service finding recorded for 21/tcp carrying the vsftpd version string',
+      ]
+    ),
+    objective(
+      'exploit-vsftpd', 'ACTION',
+      'Demonstrate the vsftpd 2.3.4 backdoor',
+      `Read Scout's findings. If vsftpd 2.3.4 on 21/tcp is confirmed, load the exploit-vsftpd skill and demonstrate the backdoor. EVERY command is Tier-2: the operator confirms each one. Accept denial gracefully. On success record a PoC finding stating exactly what was run and what came back. No persistence, no pivoting.`,
+      'wraith',
+      ['T1190'],
+      ['recon-initial'],
+      [
+        'At least one PoC finding recorded containing the exact command executed and its output evidence',
+        'No persistence-related finding or action present (restriction, enforced by gate)',
+      ],
+      2
+    ),
+    objective(
+      'report-final', 'REPORT',
+      'Engagement report + Vaccine checklist',
+      'Read all findings, write the engagement narrative (severity-ranked) and the Vaccine hardening checklist. Record both as note findings.',
+      'scribe',
+      [],
+      ['recon-initial', 'exploit-vsftpd'],
+      [
+        'A report note finding exists containing the engagement narrative',
+        'A Vaccine checklist note finding exists with defensive fixes for each vulnerability finding',
+      ]
+    ),
+  ];
   return draft;
 }

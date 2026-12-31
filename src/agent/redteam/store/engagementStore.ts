@@ -34,6 +34,8 @@ export interface EngagementStore {
   /** Write raw evidence (offloaded tool output); returns relative path. */
   writeEvidence(engagementId: string, tag: string, data: string): Promise<string>;
   readEvidence(engagementId: string, relativePath: string): Promise<string | null>;
+  /** Write a named artifact (e.g. report.md) into the engagement workspace. */
+  saveArtifact(engagementId: string, name: string, content: string): Promise<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +167,19 @@ export class JsonEngagementStore implements EngagementStore {
     } catch {
       return null;
     }
+  }
+
+  async saveArtifact(engagementId: string, name: string, content: string): Promise<string> {
+    // Artifacts are operator-facing files (reports); strictly named, never
+    // executable, and contained in the engagement workspace.
+    const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!/\.(md|txt|json)$/.test(safe)) {
+      throw new Error('artifact name must end in .md, .txt or .json');
+    }
+    const rel = path.join('artifacts', safe);
+    const abs = path.join(this.engagementDir(engagementId), rel);
+    atomicWrite(abs, content);
+    return rel;
   }
 }
 

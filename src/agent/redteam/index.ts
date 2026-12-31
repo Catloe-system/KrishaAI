@@ -21,6 +21,8 @@
  */
 
 import * as path from 'node:path';
+import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import type {
   ApprovalAuthority,
   Engagement,
@@ -41,6 +43,10 @@ import { ModelAcceptanceVerifier, RedTeamOrchestrator, type AcceptanceVerifier }
 import { createLabEngagementDraft, createAuthorizedEngagementDraft, type PlannerInput } from './orchestration/planner';
 import { validateApprovalReadiness } from './guardrails/roeGate';
 import { QueuedApprovalAuthority } from './guardrails/hitl';
+import { buildReportMarkdown, buildMemoryDigest, type MemoryDigest } from './reporting';
+import { DeceptionPlane, MockHoneypotRuntime } from './deception/registry';
+import { scanFindings, detect, verify, confirmedVulnFinding } from './vulnresearch/pipeline';
+import { expandAfterVulnResearch } from './orchestration/expansion';
 
 export interface RedTeamPlaneConfig {
   storeRoot?: string;
@@ -61,6 +67,8 @@ export interface RedTeamPlane {
   /** The red-team tool registry — holds ONLY rt_* tools. */
   readonly registry: ToolRegistry;
   readonly executor: ExecutorBridge;
+  /** Standing honeypot/canary infrastructure (own store, THE WALL mirrored). */
+  readonly deception: DeceptionPlane;
   readonly version: string;
 
   createLabEngagement(input: PlannerInput): Promise<Engagement>;
@@ -85,6 +93,15 @@ export interface RedTeamPlane {
 
   findings(id: string): Promise<Finding[]>;
   runs(id: string): Promise<RunRecord[]>;
+
+  /** Build + persist the engagement report (markdown artifact). */
+  exportReport(id: string): Promise<{ artifactPath: string; markdown: string } | null>;
+  /**
+   * Opt-in cross-engagement learning: build the memory digest for Krisha's
+   * memory module. Returns null unless the engagement was created with
+   * memoryWriteBack: true (findings can be client-sensitive).
+   */
+  memoryDigest(id: string): Promise<MemoryDigest | null>;
 }
 
 export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
@@ -119,12 +136,42 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
 
   const runner = new SpecialistRunner({ store, client: config.client, executor, authority, skillsDir, emit });
   const verifier = config.verifier ?? new ModelAcceptanceVerifier(config.client);
-  const orchestrator = new RedTeamOrchestrator({ store, runner, verifier, authority, executor, emit });
+
+  // Deception plane: standing honeypot infrastructure in its OWN store
+  // (root/deception) — outside every engagement workspace, structurally
+  // unreachable from specialists (they only receive their engagement dir).
+  const deception = new DeceptionPlane({ root: path.join(root, 'deception'), runtime: new MockHoneypotRuntime() });
+
+  // Plan expansion (three-track work): after a vuln-research objective
+  // completes, run the Scanner→Detector→Verifier pipeline over the findings,
+  // persist CONFIRMED vulns, and inject RoE-checked exploit objectives.
+  const expansionHook = async (engagement: Engagement, completed: import('./types').Objective) => {
+    if (!completed.id.startsWith('vuln-research')) return [];
+    const findings = await store.listFindings(engagement.id);
+    const verifications = verify(detect(scanFindings(findings), findings), findings);
+    for (const v of verifications) {
+      if (v.verdict === 'confirmed') {
+        await store.addFinding(engagement.id, confirmedVulnFinding(engagement.id, v, 'pipeline'));
+      }
+    }
+    const refreshed = await store.listFindings(engagement.id);
+    const injected = expandAfterVulnResearch(engagement, refreshed);
+    emit?.('REDTEAM_VULNRESEARCH_EXPANDED', {
+      engagementId: engagement.id,
+      candidates: scanFindings(findings).length,
+      confirmed: verifications.filter((v) => v.verdict === 'confirmed').length,
+      injected: injected.length,
+    });
+    return injected;
+  };
+
+  const orchestrator = new RedTeamOrchestrator({ store, runner, verifier, authority, executor, emit, expansionHook });
 
   return {
     store,
     registry,
     executor,
+    deception,
     version: REDTEAM_VERSION,
 
     async createLabEngagement(input) {
@@ -152,6 +199,27 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
       }
       const readiness = validateApprovalReadiness(engagement);
       if (!readiness.ready) return { engagement, problems: readiness.problems };
+
+      // Authorization hardening (Phase 2, blueprint §2 + §12): a non-lab
+      // engagement must have its scope document ON DISK at approval time —
+      // the sha256 of the document is recorded into the RoE so later
+      // sessions can detect a swapped/stale authorization.
+      if (!engagement.roe.lab && engagement.roe.authorization) {
+        const auth = engagement.roe.authorization;
+        let sha256: string | undefined;
+        try {
+          const content = fs.readFileSync(auth.scopeDocument, 'utf8');
+          sha256 = createHash('sha256').update(content).digest('hex');
+        } catch {
+          return {
+            engagement,
+            problems: [`scope document not readable on disk: ${auth.scopeDocument} — non-lab approval refused`],
+          };
+        }
+        auth.scopeSha256 = sha256;
+        auth.approvedAt = new Date().toISOString();
+      }
+
       engagement.status = 'approved';
       engagement.roe.operatorConsent = { approvedAt: new Date().toISOString(), method };
       await store.save(engagement);
@@ -194,6 +262,24 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
 
     findings: (id) => store.listFindings(id),
     runs: (id) => store.listRuns(id),
+
+    async exportReport(id) {
+      const engagement = await store.get(id);
+      if (!engagement) return null;
+      const [findings, runs] = await Promise.all([store.listFindings(id), store.listRuns(id)]);
+      const markdown = buildReportMarkdown(engagement, findings, runs);
+      const artifactPath = await store.saveArtifact(id, 'report.md', markdown);
+      emit?.('REDTEAM_REPORT_EXPORTED', { engagementId: id, artifactPath });
+      return { artifactPath, markdown };
+    },
+
+    async memoryDigest(id) {
+      const engagement = await store.get(id);
+      if (!engagement) return null;
+      if (engagement.memoryWriteBack !== true) return null; // opt-in only
+      const [findings, runs] = await Promise.all([store.listFindings(id), store.listRuns(id)]);
+      return buildMemoryDigest(engagement, findings, runs);
+    },
   };
 }
 
@@ -206,3 +292,8 @@ export { QueuedApprovalAuthority, InlineApprovalAuthority, AutoApproveAuthority 
 export { evaluateCommand, validateApprovalReadiness } from './guardrails/roeGate';
 export { ModelAcceptanceVerifier, RedTeamOrchestrator } from './orchestration/orchestrator';
 export { createLabEngagementDraft } from './orchestration/planner';
+export { DeceptionPlane, MockHoneypotRuntime, classifyEvent } from './deception/registry';
+export { recognizeDeception } from './deception/analyze';
+export { scanFindings, detect, verify, confirmedVulnFinding } from './vulnresearch/pipeline';
+export { expandAfterVulnResearch } from './orchestration/expansion';
+export { createReValidationDraft } from './orchestration/revalidation';

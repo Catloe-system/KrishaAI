@@ -32,12 +32,18 @@ import { GeminiRedTeamClient } from '../agent/redteam/specialists/modelClient';
 import { WslSandboxExecutor } from '../agent/redteam/executor/sandboxExecutor';
 import { QueuedApprovalAuthority } from '../agent/redteam/guardrails/hitl';
 import { defaultStoreRoot } from '../agent/redteam/store/engagementStore';
+import { RedTeamEventHub } from '../agent/redteam/events/hub';
+import { parseVoiceIntent, spokenFor, type VoiceContext } from '../agent/redteam/voice/voiceCommands';
+import { createLabEngagementDraft } from '../agent/redteam/orchestration/planner';
+import { createReValidationDraft } from '../agent/redteam/orchestration/revalidation';
 
 // Module-scoped so the emergency-stop hook below can reach the plane even
 // though it is constructed lazily inside the router factory.
 let plane: RedTeamPlane | null = null;
 const authority = new QueuedApprovalAuthority();
 const executor = new WslSandboxExecutor();
+/** Live event fan-out for the dashboard SSE stream. */
+const hub = new RedTeamEventHub();
 
 export function createRedTeamRouter(): Router {
   const router = Router();
@@ -52,6 +58,7 @@ export function createRedTeamRouter(): Router {
         client,
         executor,
         authority,
+        eventSink: hub,
       });
     }
     return plane;
@@ -169,6 +176,170 @@ export function createRedTeamRouter(): Router {
     const resolved = authority.resolve(id, decision, typeof note === 'string' ? note : undefined);
     if (!resolved) return res.status(404).json({ error: 'no such pending approval' });
     res.json({ resolved: true, decision });
+  });
+
+  // ------------------------------------------------------------------ SSE
+  // Live event stream (blueprint §10): replay recent history, then stream
+  // live. Heartbeats keep proxies from closing the connection.
+  router.get('/stream', (req: Request, res: Response) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+    res.write('retry: 3000\n\n');
+    for (const e of hub.recent(30)) {
+      res.write(`data: ${JSON.stringify(e)}\n\n`);
+    }
+    const unsubscribe = hub.subscribe((e) => {
+      try {
+        res.write(`data: ${JSON.stringify(e)}\n\n`);
+      } catch {
+        // client gone — the close handler cleans up
+      }
+    });
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': hb\n\n');
+      } catch {
+        // ignore
+      }
+    }, 15_000);
+    req.on('close', () => {
+      unsubscribe();
+      clearInterval(heartbeat);
+    });
+  });
+
+  // ---------------------------------------------------------------- voice
+  // Voice bridge (blueprint §10): Krisha's chat/TTS pipeline routes
+  // matching utterances here and speaks `spoken` back. Deterministic
+  // parser, no LLM in the loop for control commands. Voice approve
+  // resolves ALREADY-QUEUED HITL interrupts or a planned RoE — it can
+  // never originate an action.
+  router.post('/voice', async (req: Request, res: Response) => {
+    try {
+      const intent = parseVoiceIntent(String(req.body?.utterance ?? ''));
+      const p = getPlane();
+      const engagements = await p.listEngagements();
+      const active =
+        engagements.find((e) => e.status === 'active') ??
+        engagements.find((e) => e.status === 'paused') ??
+        engagements.find((e) => e.status === 'planned') ??
+        engagements.find((e) => e.status === 'approved') ??
+        null;
+      const approvals = authority.pending();
+      const findings = active ? await p.findings(active.id) : [];
+      const ctx: VoiceContext = {
+        activeTitle: active?.title,
+        activeStatus: active?.status,
+        currentObjective: active?.objectives.find((o) => o.state === 'in_progress')?.title,
+        findingsCount: findings.length,
+        pendingApprovals: approvals.length,
+        engagementCount: engagements.length,
+      };
+
+      let extra = '';
+      if (intent.intent === 'approve') {
+        if (approvals.length > 0) {
+          authority.resolve(approvals[0].id, 'approve', 'voice');
+        } else if (active?.status === 'planned') {
+          const approved = await p.approve(active.id, 'approve', 'voice');
+          if (approved.problems.length > 0) {
+            extra = ` But approval failed: ${approved.problems.join('; ')}`;
+          }
+        }
+      } else if (intent.intent === 'deny') {
+        if (approvals.length > 0) authority.resolve(approvals[0].id, 'deny', 'voice');
+      } else if (intent.intent === 'pause') {
+        if (active?.status === 'active') await p.pause(active.id);
+      } else if (intent.intent === 'resume') {
+        if (active?.status === 'paused') await p.resume(active.id);
+      } else if (intent.intent === 'abort') {
+        // Voice abort = the full emergency path: pause + drain + killAll.
+        await p.emergencyStop();
+      } else if (intent.intent === 'start') {
+        const target = intent.target ?? '192.168.56.0/24';
+        const draft = createLabEngagementDraft({
+          title: `Voice engagement vs ${target}`,
+          intent: 'Created by operator voice command',
+          targets: [target],
+        });
+        await p.store.create(draft);
+        extra = ` Draft ${draft.id} is on the dashboard — approve the RoE to unlock the executor.`;
+      }
+
+      const spoken = spokenFor(intent, ctx) + extra;
+      res.json({ handled: intent.intent !== 'unknown', intent: intent.intent, spoken });
+    } catch (err) {
+      res.status(500).json({ error: String((err as Error).message ?? err) });
+    }
+  });
+
+  // ---------------------------------------------------------------- report
+  // Engagement report as a persisted markdown artifact (reporting.ts).
+  router.get('/report', async (req: Request, res: Response) => {
+    const report = await getPlane().exportReport(String(req.query.id ?? ''));
+    if (!report) return res.status(404).json({ error: 'engagement not found' });
+    res.json(report);
+  });
+
+  // ------------------------------------------------------------- write-back
+  // Cross-engagement learning digest (opt-in per engagement). Returns the
+  // MemoryDigest for the CALLER to hand to Krisha's MemoryService — the
+  // plane never writes companion memory itself (THE WALL, one-directional).
+  router.post('/write-back', async (req: Request, res: Response) => {
+    const digest = await getPlane().memoryDigest(String(req.body?.id ?? ''));
+    if (!digest) {
+      return res.status(409).json({
+        error: 'write-back requires the engagement to be created with memoryWriteBack: true',
+      });
+    }
+    res.json({ digest });
+  });
+
+  // ------------------------------------------------------- deception plane
+  // Standing honeypot/canary infrastructure (three-track work). Manageable
+  // by the OPERATOR only — never a specialist capability.
+  router.get('/deception/assets', (_req: Request, res: Response) => {
+    res.json({ assets: getPlane().deception.listAssets() });
+  });
+
+  router.get('/deception/events', (_req: Request, res: Response) => {
+    const d = getPlane().deception;
+    res.json({ events: d.listEvents(), suspicious: d.suspicious() });
+  });
+
+  router.post('/deception/assets', async (req: Request, res: Response) => {
+    const { name, kind, host, port, bait } = req.body ?? {};
+    if (!name || !kind || !host || !bait) {
+      return res.status(400).json({ error: 'name, kind, host and bait are required' });
+    }
+    try {
+      const honeypotKind = String(kind) as 'ssh' | 'http-admin' | 'smb-share' | 'canary-file' | 'canary-token';
+      const asset = await getPlane().deception.deploy({
+        name: String(name), kind: honeypotKind, host: String(host),
+        port: typeof port === 'number' ? port : undefined, bait: String(bait),
+      });
+      res.status(201).json({ asset });
+    } catch (err) {
+      res.status(400).json({ error: String((err as Error).message ?? err) });
+    }
+  });
+
+  // Re-validation loop (three-track work, track 3): build the follow-up
+  // engagement that re-attempts every previous PoC to verify fixes hold.
+  router.post('/engagement/revalidate', async (req: Request, res: Response) => {
+    const id = String(req.body?.id ?? '');
+    const previous = await getPlane().getEngagement(id);
+    if (!previous) return res.status(404).json({ error: 'engagement not found' });
+    const findings = await getPlane().findings(id);
+    const revalidation = createReValidationDraft(previous, findings);
+    if (!revalidation) {
+      return res.status(409).json({ error: 'no PoC/vuln findings in this engagement to re-validate' });
+    }
+    const created = await getPlane().store.create(revalidation.draft);
+    res.status(201).json({ engagement: created, reValidatedFindings: revalidation.reValidatedFindings });
   });
 
   return router;

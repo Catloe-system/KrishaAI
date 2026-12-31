@@ -130,6 +130,7 @@ import { GlobeModal } from './components/globe/GlobeModal';
 import { AudioTranscriptionModal } from './components/AudioTranscriptionModal';
 import { HabitActionCard } from './components/HabitActionCard';
 import { HabitsModal } from './components/HabitsModal';
+import { RedTeamModal } from './components/RedTeamModal';
 import { ScreenVisionCard } from './components/ScreenVisionCard';
 import { ScreenVisionModal } from './components/ScreenVisionModal';
 import { ArcadeModal } from './components/arcade/ArcadeModal';
@@ -3587,6 +3588,11 @@ export default function App() {
           }}
           initialGameId={arcadeInitialGame}
         />
+      </ErrorBoundary>
+
+      {/* Red Team Plane console (Phase 2) — engagement OPPLAN, findings, HITL approvals */}
+      <ErrorBoundary fallbackTitle="Red Team Console Error" onReset={() => setActiveModal(null)}>
+        <RedTeamModal isOpen={activeModal === 'redteam'} onClose={() => setActiveModal(null)} />
       </ErrorBoundary>
 
       {/* 13. Screen Vision Studio Modal (Read & Inspect User Screen) */}

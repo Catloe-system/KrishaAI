@@ -151,6 +151,9 @@ async function main(): Promise<void> {
   // ------------------------------------------------- C5 watchdog
   await check('C5 output watchdog: >5M-char command killed, partial kept', async () => {
     if (process.platform !== 'win32') throw new Error('SKIP: Windows-only check');
+    if (!(await executor.healthCheck())) {
+      throw new Error('SKIP: executor not healthy — complete C1-C4 first (install WSL2 + Kali), then re-run');
+    }
     const outcome = await executor.run({
       command: 'seq 1 900000',
       timeoutMs: 60_000,
@@ -169,6 +172,9 @@ async function main(): Promise<void> {
   // ------------------------------------------------- C6 lab reachability
   await check(`C6 lab reachability: ping sweep of ${LAB_CIDR}`, async () => {
     if (process.platform !== 'win32') throw new Error('SKIP: Windows-only check');
+    if (!(await executor.healthCheck())) {
+      throw new Error('SKIP: executor not healthy — complete C1-C4 first (install WSL2 + Kali), then re-run');
+    }
     const outcome = await executor.run({
       command: `nmap -sn ${LAB_CIDR}`,
       timeoutMs: 120_000,

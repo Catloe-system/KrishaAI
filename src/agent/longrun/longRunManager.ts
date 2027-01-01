@@ -102,6 +102,11 @@ export class LongRunManager {
       // without strictNullChecks, where truthiness narrowing of discriminated
       // unions is disabled.
       if (validation.ok === false) {
+        this.audit?.append({
+          kind: 'blocked',
+          reason: `invalid checkpoint dropped: ${validation.reason}`,
+          taskId: checkpoint.taskId,
+        });
         this.checkpoints.delete(checkpoint.taskId);
         continue;
       }

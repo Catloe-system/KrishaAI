@@ -104,7 +104,21 @@ export interface AdvanceOutcome {
 const MAX_ADVANCES = 40;
 
 export class RedTeamOrchestrator {
+  private activeControllers = new Map<string, AbortController>();
+
   constructor(private deps: OrchestratorDeps) {}
+
+  /** Synchronously abort every active specialist run (idempotent). */
+  cancelAll(): number {
+    let count = 0;
+    for (const controller of this.activeControllers.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+        count++;
+      }
+    }
+    return count;
+  }
 
   /** Process the next ready objective (or terminal transition). One pass. */
   async advance(engagementId: string): Promise<AdvanceOutcome> {
@@ -185,15 +199,35 @@ export class RedTeamOrchestrator {
     engagement.objectives[index].runsConsumed++;
     await this.deps.store.save(engagement);
 
-    const result = await this.deps.runner.run(engagement, engagement.objectives[index]);
+    const controller = new AbortController();
+    this.activeControllers.set(engagementId, controller);
+    let result;
+    try {
+      result = await this.deps.runner.run(engagement, engagement.objectives[index], { signal: controller.signal });
+    } finally {
+      if (this.activeControllers.get(engagementId) === controller) {
+        this.activeControllers.delete(engagementId);
+      }
+    }
 
-    // Operator abort unwinds the whole engagement.
-    if (result.abortEngagement) {
-      engagement.objectives[index] = { ...engagement.objectives[index], state: 'pending', stateNote: 'operator aborted mid-run' };
-      engagement.status = 'aborted';
-      await this.deps.store.save(engagement);
+    // Re-read authoritative engagement state so concurrent pause/abort/emergencyStop
+    // is never clobbered by a stale in-memory object.
+    const latestAfterRun = await this.deps.store.get(engagementId);
+    if (!latestAfterRun) {
+      return { ran: true, status: 'aborted', reason: 'engagement removed during run' };
+    }
+    if (latestAfterRun.status === 'aborted' || result.abortEngagement) {
+      latestAfterRun.objectives[index] = { ...latestAfterRun.objectives[index], state: 'pending', stateNote: 'operator aborted mid-run' };
+      latestAfterRun.status = 'aborted';
+      await this.deps.store.save(latestAfterRun);
       this.deps.emit?.('REDTEAM_ENGAGEMENT_ABORTED', { engagementId, objectiveId: objective.id });
       return { ran: true, status: 'aborted', reason: 'operator aborted the engagement' };
+    }
+    if (latestAfterRun.status === 'paused' || controller.signal.aborted) {
+      latestAfterRun.objectives[index] = { ...latestAfterRun.objectives[index], state: 'pending', stateNote: 'paused mid-run by operator or emergency stop' };
+      latestAfterRun.status = 'paused';
+      await this.deps.store.save(latestAfterRun);
+      return { ran: true, status: 'paused', reason: 'engagement paused during run' };
     }
 
     // Independent acceptance verification — evidence, not self-report.
@@ -201,25 +235,25 @@ export class RedTeamOrchestrator {
     let evidence = '';
     if (result.objectiveDone) {
       const findings = await this.deps.store.listFindings(engagementId);
-      const verdict = await this.deps.verifier.verify(engagement, engagement.objectives[index], findings);
+      const verdict = await this.deps.verifier.verify(latestAfterRun, latestAfterRun.objectives[index], findings);
       verified = verdict.met;
       evidence = verdict.evidence;
     }
 
-    const fresh = engagement.objectives[index];
+    const fresh = latestAfterRun.objectives[index];
     if (verified) {
-      engagement.objectives[index] = completeObjective(fresh, evidence);
+      latestAfterRun.objectives[index] = completeObjective(fresh, evidence);
       this.deps.emit?.('REDTEAM_OBJECTIVE_COMPLETE', { engagementId, objectiveId: objective.id, evidence });
       // Plan expansion: the plan she starts with is not the plan she
       // finishes with. Throwing hooks are contained; novel ids only.
       if (this.deps.expansionHook) {
         try {
-          const injected = await this.deps.expansionHook(engagement, engagement.objectives[index]);
+          const injected = await this.deps.expansionHook(latestAfterRun, latestAfterRun.objectives[index]);
           if (injected.length > 0) {
-            const ids = new Set(engagement.objectives.map((o) => o.id));
+            const ids = new Set(latestAfterRun.objectives.map((o) => o.id));
             const novel = injected.filter((o) => !ids.has(o.id));
             if (novel.length > 0) {
-              engagement.objectives.push(...novel);
+              latestAfterRun.objectives.push(...novel);
               this.deps.emit?.('REDTEAM_PLAN_EXPANDED', { engagementId, after: objective.id, injected: novel.map((o) => o.id) });
             }
           }
@@ -228,19 +262,19 @@ export class RedTeamOrchestrator {
         }
       }
     } else if (fresh.runsConsumed >= fresh.maxSpecialistRuns) {
-      engagement.objectives[index] = failObjective(fresh, evidence || 'acceptance not verified and budget exhausted');
+      latestAfterRun.objectives[index] = failObjective(fresh, evidence || 'acceptance not verified and budget exhausted');
       this.deps.emit?.('REDTEAM_OBJECTIVE_FAILED', { engagementId, objectiveId: objective.id, reason: evidence });
     } else {
       // Budget remains: objective returns to pending, retried on next advance.
-      engagement.objectives[index] = {
+      latestAfterRun.objectives[index] = {
         ...fresh, state: 'pending',
         stateNote: `attempt ${fresh.runsConsumed} did not verify — ${evidence || 'objective_done not called'}`,
       };
       this.deps.emit?.('REDTEAM_OBJECTIVE_RETRY', { engagementId, objectiveId: objective.id, attempt: fresh.runsConsumed });
     }
 
-    await this.deps.store.save(engagement);
-    return { ran: true, status: engagement.status, reason: evidence || result.finalText.slice(0, 200) };
+    await this.deps.store.save(latestAfterRun);
+    return { ran: true, status: latestAfterRun.status, reason: evidence || result.finalText.slice(0, 200) };
   }
 
   /**
@@ -276,6 +310,7 @@ export class RedTeamOrchestrator {
   }
 
   async pause(engagementId: string): Promise<void> {
+    this.activeControllers.get(engagementId)?.abort();
     const engagement = await this.deps.store.get(engagementId);
     if (engagement && engagement.status === 'active') {
       engagement.status = 'paused';
@@ -292,8 +327,9 @@ export class RedTeamOrchestrator {
   }
 
   async abort(engagementId: string): Promise<Engagement | null> {
+    this.activeControllers.get(engagementId)?.abort();
     const engagement = await this.deps.store.get(engagementId);
-    if (engagement) {
+    if (engagement && engagement.status !== 'aborted') {
       engagement.status = 'aborted';
       await this.deps.store.save(engagement);
       this.deps.emit?.('REDTEAM_ENGAGEMENT_ABORTED', { engagementId, reason: 'operator abort' });

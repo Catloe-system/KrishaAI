@@ -680,7 +680,8 @@ export function createAgentSystem(host: AgentHost): AgentSystem {
   // a persistence loop); single-active-session concurrency; resume is NEVER
   // blind (checkpoint + lifecycle + duplicate-action + budget + emergency
   // stop revalidated first; Phase 18 re-checks every action at execution).
-  const longRun = new LongRunManager(core, bus, { audit: safetyAudit });  longRun.setEmergencyProbe(() => emergencyStop.isActive());
+  const longRun = new LongRunManager(core, bus, { storage: localStorageAdapter, audit: safetyAudit });
+  longRun.setEmergencyProbe(() => emergencyStop.isActive());
   registry.registerAll(createLongRunTools({
     manager: longRun,
     pollExecutor: async (toolName, input, ctx) =>

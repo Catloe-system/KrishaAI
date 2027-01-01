@@ -123,6 +123,7 @@ export function isSensitiveOperatorPath(p: string): boolean {
   if (p.startsWith('/api/rollback/')) return true;
   if (p.startsWith('/api/quarantine/')) return true;
   if (p.startsWith('/api/security/')) return true;
+  if (p.startsWith('/api/redteam/')) return true;
   return (
     p === '/api/permissions/session' ||
     p === '/api/safety/stop/activate' ||

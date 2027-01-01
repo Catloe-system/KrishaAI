@@ -53,6 +53,9 @@ export interface ToolDeps {
   counters: RunCounters;
   /** Red-team event sink for streaming/audit. */
   emit?: (name: string, payload?: unknown) => void;
+  /** Live cancellation probe checked before executing side-effecting actions. */
+  signal?: AbortSignal;
+  isCancelled?: () => boolean;
 }
 
 const MAX_FINDING_DETAIL = 20_000;
@@ -104,8 +107,48 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
     },
     async execute(input) {
       const command = String(input.command ?? '');
-      const engagement = deps.engagement();
+      const initialEngagement = deps.engagement();
       const objective = deps.objective();
+
+      // Always re-read live engagement state and cancellation before acting
+      // so stale closures can never bypass pause, abort, or emergency stop.
+      const checkActive = async (): Promise<{ ok: true; engagement: Engagement } | { ok: false; result: ToolResult }> => {
+        if (deps.signal?.aborted || deps.isCancelled?.()) {
+          deps.emit?.('REDTEAM_TOOL_CANCELLED', { engagementId: initialEngagement.id, objectiveId: objective.id, command, reason: 'signal_aborted' });
+          return {
+            ok: false,
+            result: {
+              success: false,
+              error: 'EXECUTION CANCELLED by emergency stop or operator cancellation.',
+              errorKind: 'cancelled',
+              retryable: false,
+              metadata: { cancelled: true },
+            },
+          };
+        }
+        const live = await deps.store.get(initialEngagement.id);
+        if (!live || live.status !== 'active') {
+          const status = live?.status ?? 'missing';
+          const isAbort = status === 'aborted';
+          if (isAbort) deps.counters.abortEngagement = true;
+          deps.emit?.('REDTEAM_TOOL_CANCELLED', { engagementId: initialEngagement.id, objectiveId: objective.id, command, reason: `engagement_${status}` });
+          return {
+            ok: false,
+            result: {
+              success: false,
+              error: `EXECUTION CANCELLED: engagement is ${status}.`,
+              errorKind: 'cancelled',
+              retryable: false,
+              metadata: { cancelled: true, abortEngagement: isAbort, status },
+            },
+          };
+        }
+        return { ok: true, engagement: live };
+      };
+
+      const preCheck = await checkActive();
+      if (preCheck.ok === false) return preCheck.result;
+      let engagement = preCheck.engagement;
       deps.emit?.('REDTEAM_TOOL_EXEC', { engagementId: engagement.id, objectiveId: objective.id, command });
 
       // The gate runs BEFORE anything else — every time, no exceptions.
@@ -159,7 +202,11 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
         }
         approved = true;
         operatorNote = hitl.outcome.note;
-        // Tier 1: category is confirmed once per engagement — persist it.
+        // Re-check live state after waiting on HITL approval.
+        const postHitl = await checkActive();
+        if (postHitl.ok === false) return postHitl.result;
+        engagement = postHitl.engagement;
+        // Tier 1: category is confirmed once per engagement — persist it on the fresh record.
         if (gate.tier === 1 && gate.category) {
           if (!engagement.confirmedCategories.includes(gate.category)) {
             engagement.confirmedCategories.push(gate.category);
@@ -169,6 +216,10 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
         }
       }
 
+      // Final pre-exec cancellation & live-state check right before executor.run().
+      const preExec = await checkActive();
+      if (preExec.ok === false) return preExec.result;
+
       // Executor health is part of the gate: no sandbox, no commands.
       const healthy = await deps.executor.healthCheck();
       if (!healthy) {
@@ -176,6 +227,9 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
           gate, executorUnavailable: true,
         });
       }
+
+      const finalCheck = await checkActive();
+      if (finalCheck.ok === false) return finalCheck.result;
 
       const outcome = await deps.executor.run({
         command,

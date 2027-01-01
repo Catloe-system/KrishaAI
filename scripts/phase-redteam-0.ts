@@ -216,6 +216,8 @@ async function main(): Promise<void> {
       authority: new InlineApprovalAuthority('deny'),
     });
     const eng = await denyPlane.createLabEngagement(labEngagement());
+    eng.status = 'active';
+    await denyPlane.store.save(eng);
     const denyTools = buildRedTeamTools({
       store: denyPlane.store, executor, authority: new InlineApprovalAuthority('deny'),
       skillsDir: path.join(root, 'skills'),
@@ -235,6 +237,8 @@ async function main(): Promise<void> {
       authority: approveAuthority,
     });
     const eng2 = await approvePlane.createLabEngagement(labEngagement());
+    eng2.status = 'active';
+    await approvePlane.store.save(eng2);
     const counters2 = { toolCalls: 0, interrupts: 0, refusals: 0, denied: 0, abortEngagement: false };
     const tools2 = buildRedTeamTools({
       store: approvePlane.store, executor, authority: approveAuthority,
@@ -256,6 +260,8 @@ async function main(): Promise<void> {
       authority: new InlineApprovalAuthority('abort'),
     });
     const eng3 = await abortPlane.createLabEngagement(labEngagement());
+    eng3.status = 'active';
+    await abortPlane.store.save(eng3);
     const tools3 = buildRedTeamTools({
       store: abortPlane.store, executor, authority: new InlineApprovalAuthority('abort'),
       skillsDir: path.join(root, 'skills'),

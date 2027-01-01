@@ -34,6 +34,8 @@ export interface RunnerDeps {
   authority: ApprovalAuthority;
   skillsDir: string;
   emit?: (name: string, payload?: unknown) => void;
+  /** Optional external cancellation probe (e.g. emergency stop latch). */
+  isCancelled?: () => boolean;
 }
 
 /** Hard loop budgets (blueprint §12: runaway cost defense). */
@@ -60,24 +62,44 @@ export class SpecialistRunner {
    * to THIS engagement/objective pair via a per-run registry — the
    * plane-level registry is a catalog, execution flows through here only.
    */
-  async run(engagement: Engagement, objective: Objective): Promise<SpecialistRunResult> {
+  async run(
+    engagement: Engagement,
+    objective: Objective,
+    opts?: { signal?: AbortSignal }
+  ): Promise<SpecialistRunResult> {
     const def = specialistFor(objective.specialist);
     const counters: RunCounters = {
       toolCalls: 0, interrupts: 0, refusals: 0, denied: 0, abortEngagement: false,
     };
     const startedAt = new Date().toISOString();
+    let currentEngagement = engagement;
 
-    // Per-run registry: closures bound to this engagement+objective.
+    const refreshLiveState = async (): Promise<boolean> => {
+      if (opts?.signal?.aborted || this.deps.isCancelled?.()) {
+        return false;
+      }
+      const live = await this.deps.store.get(engagement.id);
+      if (!live || live.status !== 'active') {
+        if (live?.status === 'aborted') counters.abortEngagement = true;
+        return false;
+      }
+      currentEngagement = live;
+      return true;
+    };
+
+    // Per-run registry: closures read the refreshed engagement reference and live cancellation.
     const runRegistry = new ToolRegistry();
     const runTools = buildRedTeamTools({
       store: this.deps.store,
       executor: this.deps.executor,
       authority: this.deps.authority,
       skillsDir: this.deps.skillsDir,
-      engagement: () => engagement,
+      engagement: () => currentEngagement,
       objective: () => objective,
       counters,
       emit: this.deps.emit,
+      signal: opts?.signal,
+      isCancelled: this.deps.isCancelled,
     });
     runRegistry.registerAll(runTools);
 
@@ -88,7 +110,7 @@ export class SpecialistRunner {
 
     const findings = await this.deps.store.listFindings(engagement.id);
     const kickoff = specialistKickoff(
-      engagement,
+      currentEngagement,
       objective,
       findings.slice(-40).map((f) => ({ id: f.id, kind: f.kind, label: f.label }))
     );
@@ -106,6 +128,15 @@ export class SpecialistRunner {
     });
 
     while (iterations < MAX_MODEL_ITERATIONS && counters.toolCalls < MAX_TOOL_CALLS) {
+      // Authoritative cancellation & live-state check before every model turn.
+      if (!(await refreshLiveState())) {
+        aborted = true;
+        this.deps.emit?.('REDTEAM_SPECIALIST_CANCELLED', {
+          engagementId: engagement.id, objectiveId: objective.id, phase: 'before_model',
+        });
+        break;
+      }
+
       iterations++;
 
       const turn: ModelTurn = await this.deps.client.call({
@@ -113,6 +144,15 @@ export class SpecialistRunner {
         contents,
         tools: specs,
       });
+
+      // Re-check after model turn returns — stop may have fired while awaiting the LLM.
+      if (!(await refreshLiveState())) {
+        aborted = true;
+        this.deps.emit?.('REDTEAM_SPECIALIST_CANCELLED', {
+          engagementId: engagement.id, objectiveId: objective.id, phase: 'after_model',
+        });
+        break;
+      }
 
       if (!turn.functionCalls || turn.functionCalls.length === 0) {
         finalText = turn.text ?? '';
@@ -123,6 +163,14 @@ export class SpecialistRunner {
       contents.push({ role: 'model', parts: turn.functionCalls.map((c) => ({ functionCall: { name: c.name, args: c.args } })) });
 
       for (const call of turn.functionCalls) {
+        // Authoritative cancellation & live-state check before EVERY tool call.
+        if (!(await refreshLiveState())) {
+          aborted = true;
+          this.deps.emit?.('REDTEAM_SPECIALIST_CANCELLED', {
+            engagementId: engagement.id, objectiveId: objective.id, phase: 'before_tool', tool: call.name,
+          });
+          break;
+        }
         if (counters.toolCalls >= MAX_TOOL_CALLS) {
           contents.push({
             role: 'user',
@@ -141,23 +189,28 @@ export class SpecialistRunner {
           counters.abortEngagement = true;
           aborted = true;
         }
-        // L5 — re-inject the EngagementContext with EVERY tool response.
+        if (result.metadata && (result.metadata as Record<string, unknown>).cancelled) {
+          aborted = true;
+        }
+        // L5 — re-inject the fresh EngagementContext with EVERY tool response.
         contents.push({
           role: 'user',
           parts: [
             { functionResponse: { name: call.name, response: { success: result.success, output: result.output ?? result.error, error: result.error, metadata: result.metadata } } },
-            { text: engagementContextSlice(engagement, objective) },
+            { text: engagementContextSlice(currentEngagement, objective) },
           ],
         });
+        if (aborted) break;
       }
 
       if (aborted || objectiveDone) break;
     }
 
+    // Honest outcome: calling tools without calling rt_objective_done is NEVER 'complete'.
     const outcome: RunRecord['outcome'] = aborted
       ? 'aborted'
-      : objectiveDone || counters.toolCalls > 0 ? 'complete'
-      : counters.toolCalls >= MAX_TOOL_CALLS ? 'budget_exhausted'
+      : counters.toolCalls >= MAX_TOOL_CALLS && !objectiveDone ? 'budget_exhausted'
+      : objectiveDone ? 'complete'
       : 'failed';
 
     await this.deps.store.addRun(engagement.id, {

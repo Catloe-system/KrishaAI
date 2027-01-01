@@ -236,6 +236,9 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
     abort: (id) => orchestrator.abort(id),
 
     emergencyStop: async () => {
+      // 0. Synchronously abort every active specialist controller before any
+      //    async disk I/O so no new model turn or tool call can race ahead.
+      orchestrator.cancelAll();
       // 1. Pause every ACTIVE engagement (orchestrator stops dispatching;
       //    in-flight specialist turns wind down at their next gate check).
       const engagements = await store.list();

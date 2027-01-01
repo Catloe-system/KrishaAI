@@ -761,11 +761,35 @@ const ENFORCED_ROUTES: Record<string, { permission?: string; stopBlock: boolean;
   "/api/redteam/engagement/resume": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 10, windowMs: 60_000 } },
   "/api/redteam/engagement/abort": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
   "/api/redteam/approval/decision": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 30, windowMs: 60_000 } },
+  "/api/redteam/voice": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 30, windowMs: 60_000 } },
+  "/api/redteam/write-back": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/deception/assets": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 20, windowMs: 60_000 } },
+  "/api/redteam/engagement/revalidate": { permission: "redteam.engagement", stopBlock: true, rate: { group: "redteam", limit: 10, windowMs: 60_000 } },
 };
 
 app.use((req, res, next) => {
   const rule = ENFORCED_ROUTES[req.path];
   if (!rule) {
+    // Structural fail-closed guard: any future state-changing Red Team route
+    // added without an explicit ENFORCED_ROUTES entry is denied by default.
+    if (
+      req.path.startsWith("/api/redteam/") &&
+      req.method !== "GET" &&
+      req.method !== "HEAD" &&
+      req.method !== "OPTIONS"
+    ) {
+      res.status(403).json({
+        success: false,
+        error: "redteam_route_not_enforced",
+        path: req.path,
+      });
+      return;
+    }
+    next();
+    return;
+  }
+  // GET /api/redteam/deception/assets is read-only (operator auth still applies).
+  if (req.path === "/api/redteam/deception/assets" && req.method === "GET") {
     next();
     return;
   }

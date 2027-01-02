@@ -38,3 +38,12 @@ export { SshTailSensor, SshTailFile, spawnSshRunner, DEFAULT_LAB_CIDR } from './
 export type { SshTailOptions, SshCommandRunner } from './sensors/sshTail';
 export { BlueMonitor } from './monitor';
 export type { BlueMonitorOptions, MonitorStatus, SensorStatus, PollableSensor } from './monitor';
+
+// Sentry + wall + hardening (B2)
+export { buildBlueTools, blueToolSpecs, toolResultForModel } from './tools/blueTools';
+export type { BlueToolDeps } from './tools/blueTools';
+export { SentryWatchAgent, validateDecision } from './watch/watchAgent';
+export type { SentryOptions, SentryDecision, WindowOutcome, WindowReview } from './watch/watchAgent';
+export { sentrySystemPrompt } from './watch/prompt';
+export { wrapUntrusted, neutralizeUntrustedTokens, UNTRUSTED_POLICY } from './safety/untrusted';
+export type { NeutralizeResult } from './safety/untrusted';

@@ -20,7 +20,8 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import { RuleEngine } from './rules/matcher';
-import type { BlueEventInput, BlueRule, BlueSeverity } from './rules/types';
+import type { BlueEvent, BlueEventInput, BlueRule, BlueSeverity } from './rules/types';
+import type { SentryWatchAgent } from './watch/watchAgent';
 import { BlueEventStore } from './store/blueStore';
 import { BlueEventHub } from './store/hub';
 import { BlueIncidentStore } from './store/incidents';
@@ -56,6 +57,27 @@ export interface BlueMonitorOptions {
   hub: BlueEventHub;
   /** Poll interval ms (default 5_000; AutoBot's watch defaults are 15s/25-batch). */
   intervalMs?: number;
+  /** Optional sentry: unmatched-event windows are handed to it for review. */
+  sentry?: SentryWatchAgent;
+  /** Events buffered before a sentry review fires (default: sentry's maxBatch or 25). */
+  sentryBatchSize?: number;
+  /**
+   * Injected incident store. Pass THE SAME instance to the sentry and blue
+   * tools - two stores over one incidents.json would clobber each other.
+   */
+  incidentStore?: BlueIncidentStore;
+}
+
+export interface MonitorStatus {
+  label: string;
+  running: boolean;
+  intervalMs: number;
+  sensors: SensorStatus[];
+  events: ReturnType<BlueEventStore['stats']>;
+  incidents: number;
+  rules: number;
+  /** Present when a sentry is attached. */
+  sentry?: { reviews: number; alerts: number; failed: number; pending: number };
 }
 
 export interface SensorStatus {
@@ -104,6 +126,10 @@ export class BlueMonitor {
   private emittedTotal = 0;
   private gapTotal = 0;
   private polling = false;
+  private readonly sentry?: SentryWatchAgent;
+  private readonly sentryBatchSize: number;
+  /** Un-reviewed log_line events waiting for the sentry window. */
+  private pendingWindow: BlueEvent[] = [];
 
   constructor(opts: BlueMonitorOptions) {
     this.label = opts.label;
@@ -113,8 +139,10 @@ export class BlueMonitor {
     this.hub = opts.hub;
     this.intervalMs = opts.intervalMs ?? 5_000;
     this.ruleCount = opts.rules.length;
+    this.sentry = opts.sentry;
+    this.sentryBatchSize = opts.sentryBatchSize ?? opts.sentry?.maxBatch ?? 25;
     this.engine = new RuleEngine(opts.rules);
-    this.incidents = new BlueIncidentStore({ root: opts.root, label: opts.label });
+    this.incidents = opts.incidentStore ?? new BlueIncidentStore({ root: opts.root, label: opts.label });
     this.stateFile = path.join(opts.root, 'monitor-state.json');
     for (const s of this.sensors) {
       this.sensorStats.set(s.id, { healthy: false, lastPollAt: null, lastError: null, eventsEmitted: 0, gapsReported: 0 });
@@ -193,6 +221,7 @@ export class BlueMonitor {
             events++;
             stats.eventsEmitted++;
             this.emittedTotal++;
+            if (event.kind === 'log_line') this.pendingWindow.push(event);
             for (const fire of this.engine.push(event)) {
               const incident = this.incidents.open({
                 ruleId: fire.ruleId,
@@ -213,6 +242,11 @@ export class BlueMonitor {
           this.hub.emit({ type: 'gap', source: sensor.id, target: sensor.target, detail: `sensor_error: ${(error as Error).message}`, receivedAt: Date.now() });
         }
       }
+      // Sentry window: unmatched events hand off for review when the batch
+      // is full or the oldest pending event has waited past the interval.
+      if (this.sentry) {
+        incidents += await this.flushSentryWindow();
+      }
     } finally {
       this.polling = false;
       this.persist();
@@ -231,6 +265,34 @@ export class BlueMonitor {
     });
     this.hub.emit({ type: 'event', event });
     return event;
+  }
+
+  /** Hand pending windows to the sentry. Returns incidents it opened. */
+  private async flushSentryWindow(): Promise<number> {
+    if (!this.sentry || this.pendingWindow.length === 0) return 0;
+    const now = Date.now();
+    const oldest = this.pendingWindow[0]?.receivedAt ?? now;
+    const due = this.pendingWindow.length >= this.sentryBatchSize
+      || (now - oldest) >= this.sentry.minIntervalMs;
+    if (!due) return 0;
+    const batch = this.pendingWindow.splice(0, this.sentryBatchSize);
+    const byTarget = new Map<string, BlueEvent[]>();
+    for (const e of batch) {
+      const list = byTarget.get(e.target) ?? [];
+      list.push(e);
+      byTarget.set(e.target, list);
+    }
+    let opened = 0;
+    for (const [target, events] of byTarget) {
+      try {
+        const review = await this.sentry.reviewWindow(events, target);
+        if (review.incident) opened++;
+      } catch (error) {
+        // A crashed review must never kill the poll loop - honest gap instead.
+        this.hub.emit({ type: 'gap', source: 'sentry', target, detail: `review crashed: ${(error as Error).message}`, receivedAt: Date.now() });
+      }
+    }
+    return opened;
   }
 
   status(): MonitorStatus {
@@ -254,6 +316,9 @@ export class BlueMonitor {
       events: this.store.stats(),
       incidents: this.incidents.count(),
       rules: this.ruleCount,
+      ...(this.sentry
+        ? { sentry: { ...this.sentry.stats(), pending: this.pendingWindow.length } }
+        : {}),
     };
   }
 

@@ -30,6 +30,7 @@ import {
   failObjective,
   startObjective,
 } from './opplan';
+import { mechanicalAcceptance } from './mechanicalAcceptance';
 import { validateApprovalReadiness } from '../guardrails/roeGate';
 
 export interface AcceptanceVerifier {
@@ -195,10 +196,18 @@ export class RedTeamOrchestrator {
       return { ran: false, status: engagement.status, reason: `objective ${objective.id} out of budget` };
     }
 
-    engagement.objectives[index] = startObjective(objective);
+    const starting = startObjective(objective);
+    // Preserve the retry directive: startObjective resets stale notes, but a
+    // stateNote written by the previous attempt's retry IS the instruction
+    // for this attempt (R5) — clearing it would blind the retry.
+    if (objective.stateNote) starting.stateNote = objective.stateNote;
+    engagement.objectives[index] = starting;
     engagement.objectives[index].runsConsumed++;
     await this.deps.store.save(engagement);
 
+    // Snapshot for the mechanical acceptance pre-check (R4): only findings
+    // produced by THIS run count toward its acceptance criteria.
+    const findingsBefore = (await this.deps.store.listFindings(engagementId)).length;
     const controller = new AbortController();
     this.activeControllers.set(engagementId, controller);
     let result;
@@ -231,13 +240,27 @@ export class RedTeamOrchestrator {
     }
 
     // Independent acceptance verification — evidence, not self-report.
+    // Reliability repair R4: the MECHANICAL pre-check runs first. If the
+    // findings this run produced plainly cannot satisfy the machine-checkable
+    // criteria, the model verifier is never consulted (it hallucinated "met"
+    // in exactly this situation during the live run).
     let verified = false;
     let evidence = '';
     if (result.objectiveDone) {
       const findings = await this.deps.store.listFindings(engagementId);
-      const verdict = await this.deps.verifier.verify(latestAfterRun, latestAfterRun.objectives[index], findings);
-      verified = verdict.met;
-      evidence = verdict.evidence;
+      const runFindings = findings.slice(findingsBefore);
+      const mechanical = mechanicalAcceptance(latestAfterRun.objectives[index], runFindings);
+      if (mechanical.enforced && !mechanical.met) {
+        verified = false;
+        evidence = `mechanical pre-check: ${mechanical.unmet.join('; ')}`;
+        this.deps.emit?.('REDTEAM_ACCEPTANCE_MECHANICAL_FAIL', {
+          engagementId, objectiveId: objective.id, unmet: mechanical.unmet,
+        });
+      } else {
+        const verdict = await this.deps.verifier.verify(latestAfterRun, latestAfterRun.objectives[index], findings);
+        verified = verdict.met;
+        evidence = verdict.evidence;
+      }
     }
 
     const fresh = latestAfterRun.objectives[index];
@@ -262,13 +285,21 @@ export class RedTeamOrchestrator {
         }
       }
     } else if (fresh.runsConsumed >= fresh.maxSpecialistRuns) {
-      latestAfterRun.objectives[index] = failObjective(fresh, evidence || 'acceptance not verified and budget exhausted');
+      latestAfterRun.objectives[index] = failObjective(
+        fresh,
+        evidence || `${result.diagnosis ? `[diagnosis: ${result.diagnosis}] ` : ''}acceptance not verified and budget exhausted`,
+      );
       this.deps.emit?.('REDTEAM_OBJECTIVE_FAILED', { engagementId, objectiveId: objective.id, reason: evidence });
     } else {
       // Budget remains: objective returns to pending, retried on next advance.
+      // Reliability repair R5: the retry note is a DIRECTIVE, not just a
+      // status — "try the same thing again" was the observed failure mode.
       latestAfterRun.objectives[index] = {
         ...fresh, state: 'pending',
-        stateNote: `attempt ${fresh.runsConsumed} did not verify — ${evidence || 'objective_done not called'}`,
+        stateNote:
+          `attempt ${fresh.runsConsumed} did not verify — ${evidence || 'objective_done not called'}` +
+          `${result.diagnosis ? ` [diagnosis: ${result.diagnosis}]` : ''}` +
+          ` — CHANGE STRATEGY: do not repeat the same commands; check rt_list_tools / rt_list_skills and plan a different approach within the RoE.`,
       };
       this.deps.emit?.('REDTEAM_OBJECTIVE_RETRY', { engagementId, objectiveId: objective.id, attempt: fresh.runsConsumed });
     }

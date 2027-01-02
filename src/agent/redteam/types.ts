@@ -31,7 +31,7 @@ export type EngagementStatus =
   | 'aborted';   // operator aborted
 
 /** Kill-chain phase an objective belongs to (Decepticon OPPLAN naming). */
-export type ObjectivePhase = 'INITIAL_ACCESS' | 'PERSISTENCE' | 'ACTION' | 'REPORT';
+export type ObjectivePhase = 'INITIAL_ACCESS' | 'PERSISTENCE' | 'ACTION' | 'POST_EXPLOIT' | 'LATERAL_MOVEMENT' | 'REPORT';
 
 export type ObjectiveState = 'pending' | 'in_progress' | 'blocked' | 'complete' | 'failed';
 
@@ -73,11 +73,30 @@ export interface RoE {
    * whose targets cannot all be matched here is refused (Tier 3).
    */
   targets: string[];
+  /**
+   * How far the plan may grow on its own after an evidenced exploit.
+   * UNSET means `none`: the plan the operator approved is the plan that
+   * runs. Lab drafts default to `full`; the demo draft and non-lab
+   * engagements default to `none` unless the operator opts in.
+   *   none   - no chaining
+   *   survey - inject a post-exploit survey of the foothold
+   *   full   - survey, then lateral movement to other approved hosts
+   *            (still suppressed by `no-lateral-movement` or a one-host RoE)
+   */
+  chaining?: 'none' | 'survey' | 'full';
   /** Restriction tags; each maps to hard-blocked command patterns. */
   restrictions: RoERestriction[];
   /** Free-form human restrictions surfaced in every specialist prompt. */
   restrictionsNotes: string[];
   successCriteria: string[];
+  /**
+   * Attacker-side endpoints (payload callback host / listener bind address).
+   * The ONLY addresses a payload may ever call back to. They pass the scope
+   * check like targets do — so a reverse shell pointing anywhere else
+   * (a real LAN host, a public IP) is refused in code. Optional; without it,
+   * only `targets` may serve as callback addresses.
+   */
+  callbackHosts?: string[];
   /** Lab engagements (default) never require authorization documents. */
   lab: boolean;
   /** MUST be present when lab === false, or the gate refuses everything. */
@@ -94,6 +113,7 @@ export type RoERestriction =
   | 'no-exfil'
   | 'no-social-engineering'
   | 'no-credential-storage'
+  | 'no-lateral-movement'
   | 'lab-only';
 
 export const DEFAULT_LAB_RESTRICTIONS: RoERestriction[] = [
@@ -156,7 +176,7 @@ export interface Engagement {
 // Findings + run records (state lives on disk, never in agent memory)
 // ---------------------------------------------------------------------------
 
-export type FindingKind = 'host' | 'service' | 'cred' | 'vuln' | 'poc' | 'note';
+export type FindingKind = 'host' | 'service' | 'cred' | 'vuln' | 'poc' | 'payload' | 'note';
 
 /**
  * Vuln-research pipeline metadata (three-track work): findings promoted by

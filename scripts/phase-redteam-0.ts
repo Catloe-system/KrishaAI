@@ -301,7 +301,9 @@ async function main(): Promise<void> {
     const root = tempRoot('fresh');
     const client = new ScriptedModelClient([
       { functionCalls: [{ name: 'rt_exec', args: { command: 'nmap -sV 192.168.56.20', target: '192.168.56.20' } }] },
-      { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'scanned' } }] },
+      // Mechanical acceptance (R4) demands recorded evidence before done counts
+      { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'service', label: 'vsftpd 2.3.4 on 21/tcp', detail: 'banner with version observed' } }] },
+      { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'scanned, service recorded' } }] },
     ]);
     const plane = createRedTeamPlane({
       storeRoot: root, client, executor: new MockExecutor([{ match: 'nmap', output: MOCK_LAB_NMAP }]),

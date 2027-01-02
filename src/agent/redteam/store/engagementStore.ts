@@ -112,6 +112,13 @@ export class JsonEngagementStore implements EngagementStore {
     const dir = this.engagementDir(engagementId);
     const file = path.join(dir, 'findings.json');
     const findings: Finding[] = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // Reliability repair R2: identical (kind, label, target) records are the
+    // SAME finding. Retried runs and re-run pipeline stages used to append
+    // copies; now the existing finding is returned unchanged (idempotent).
+    const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    const dedupKey = (f: Pick<Finding, 'kind' | 'label' | 'target'>) => `${f.kind}::${norm(f.label)}::${f.target ?? ''}`;
+    const duplicate = findings.find((f) => dedupKey(f) === dedupKey(finding as Pick<Finding, 'kind' | 'label' | 'target'>));
+    if (duplicate) return duplicate;
     const full: Finding = {
       ...finding,
       id: rtId('find'),

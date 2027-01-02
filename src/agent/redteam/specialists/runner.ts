@@ -51,6 +51,8 @@ export interface SpecialistRunResult {
   abortEngagement: boolean;
   finalText: string;
   objectiveDone: boolean;
+  /** Reliability repair R7: plain-language reason the run underperformed. */
+  diagnosis?: string;
 }
 
 export class SpecialistRunner {
@@ -96,6 +98,7 @@ export class SpecialistRunner {
       skillsDir: this.deps.skillsDir,
       engagement: () => currentEngagement,
       objective: () => objective,
+      availableTools: () => allowedNames,
       counters,
       emit: this.deps.emit,
       signal: opts?.signal,
@@ -106,10 +109,21 @@ export class SpecialistRunner {
     // Which tools does this role get? Intersection with the role definition
     // (the registry holds only rt_* tools anyway — THE WALL L1).
     const allowed = runRegistry.list().filter((t: AgentTool) => def.tools.includes(t.name));
+    const allowedNames = allowed.map((t: AgentTool) => t.name);
     const specs = functionSpecsFor(allowed);
 
     const findings = await this.deps.store.listFindings(engagement.id);
-    const kickoff = specialistKickoff(
+    // Reliability repair R5: a retried objective MUST change approach. The
+    // banner names the attempt, the previous failure and the directive; the
+    // engagement-context slice re-injects it every iteration via stateNote.
+    const attemptBanner =
+      // NOTE: the orchestrator increments runsConsumed BEFORE the run, so a
+      // first attempt already arrives with runsConsumed === 1.
+      objective.runsConsumed > 1
+        ? `ATTEMPT ${objective.runsConsumed} of ${objective.maxSpecialistRuns}. A previous attempt did NOT verify:\n${objective.stateNote ?? '(no failure note recorded)'}\n` +
+          `CHANGE STRATEGY — do not repeat the same commands. Inspect your tools (rt_list_tools) and available skills (rt_list_skills), then plan a DIFFERENT approach within the RoE.\n\n`
+        : '';
+    const kickoff = attemptBanner + specialistKickoff(
       currentEngagement,
       objective,
       findings.slice(-40).map((f) => ({ id: f.id, kind: f.kind, label: f.label }))
@@ -225,6 +239,22 @@ export class SpecialistRunner {
       note: finalText.slice(0, 500) || (objectiveDone ? 'objective done marker set' : 'no final text'),
     });
 
+    // Reliability repair R7: say WHY a run underperformed instead of
+    // leaving a bare 'failed' for the operator to decode.
+    const diagnosis =
+      counters.toolCalls === 0 && outcome !== 'aborted'
+        ? 'no tool calls — the model took no actions at all'
+        : counters.refusals >= 3
+          ? `${counters.refusals} commands refused — scope or vocabulary mismatch; re-read the RoE digest before retrying`
+          : outcome === 'budget_exhausted'
+            ? 'tool-call budget exhausted mid-objective — work more narrowly'
+            : undefined;
+    if (diagnosis) {
+      this.deps.emit?.('REDTEAM_RUN_DIAGNOSIS', {
+        engagementId: engagement.id, objectiveId: objective.id, outcome, diagnosis,
+      });
+    }
+
     this.deps.emit?.('REDTEAM_SPECIALIST_END', {
       engagementId: engagement.id, objectiveId: objective.id,
       outcome, toolCalls: counters.toolCalls, refusals: counters.refusals,
@@ -239,6 +269,7 @@ export class SpecialistRunner {
       abortEngagement: counters.abortEngagement,
       finalText,
       objectiveDone,
+      ...(diagnosis ? { diagnosis } : {}),
     };
   }
 

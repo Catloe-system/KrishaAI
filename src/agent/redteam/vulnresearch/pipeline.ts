@@ -41,6 +41,18 @@ export const KNOWN_SIGNATURES: VulnSignature[] = [
   { name: 'Samba 3.x command execution', cve: 'CVE-2007-2447', match: /samba 3\.0\.2[0-9]/, severity: 'high', verifyChannel: 'port-open' },
   { name: 'vsftpd pre-3.0.3 (legacy)', match: /vsftpd (1\.[0-9]|2\.[0-2])/, severity: 'medium', verifyChannel: 'port-open' },
   { name: 'Apache 2.2 (legacy, EOL)', match: /apache 2\.2\./, severity: 'medium', verifyChannel: 'version-range' },
+  // Offense feature batch: wider lab-classic coverage (services commonly
+  // found on intentionally-vulnerable ranges). A match is only a CANDIDATE —
+  // the detector still demands two channels and the verifier reachability.
+  { name: 'ProFTPD 1.3.1 mod_backdoor', cve: 'CVE-2010-3903', match: /proftpd[- ]?1\.3\.1\b/, severity: 'critical', verifyChannel: 'port-open' },
+  { name: 'Java RMI registry exposed (unauthenticated)', match: /java rmi|rmi registry|rmiregistry/, severity: 'high', verifyChannel: 'port-open' },
+  { name: 'Apache Tomcat examples/manager application exposed', match: /tomcat.{0,40}\b(examples|manager|host-manager)\b/, severity: 'medium', verifyChannel: 'version-range' },
+  { name: 'PHP 5.x (end-of-life)', match: /php[\/ ]5\.[0-4]\.\d/, severity: 'medium', verifyChannel: 'banner-exact' },
+  { name: 'OpenSSH 4.x (end-of-life)', match: /openssh[ _-]?4\.\d/, severity: 'medium', verifyChannel: 'version-range' },
+  { name: 'MySQL 5.0.x (end-of-life)', match: /mysql.{0,16}\b5\.0\.\d/, severity: 'medium', verifyChannel: 'version-range' },
+  { name: 'VNC 4.1.1 (weak authentication)', match: /vnc.{0,12}4\.1\.1|realvnc 4\.1/, severity: 'high', verifyChannel: 'port-open' },
+  { name: 'rlogin/rsh (r-services) exposed', match: /\b(?:rlogin|rsh|rexec)\b/, severity: 'medium', verifyChannel: 'port-open' },
+  { name: 'telnetd (cleartext remote login)', match: /\btelnetd?\b/, severity: 'medium', verifyChannel: 'port-open' },
 ];
 
 // ---------------------------------------------------------------------------

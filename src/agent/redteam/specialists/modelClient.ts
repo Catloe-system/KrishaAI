@@ -102,6 +102,46 @@ function toDeclaration(spec: import('../types').FunctionSpec): unknown {
  * The assertions that matter (L5 context re-injection on EVERY call,
   fresh contents per run) run against what this records.
  */
+/**
+ * Reliability repair R6: the live run degraded under API rate limits and the
+ * whole objective stalled. FallbackModelClient retries the primary a bounded
+ * number of times (empty turns count as failures — they were the other
+ * degradation mode), then hands the turn to a fallback client. If BOTH fail,
+ * the original error propagates and the run fails honestly.
+ */
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+export class FallbackModelClient implements RedTeamModelClient {
+  constructor(
+    private readonly primary: RedTeamModelClient,
+    private readonly fallback: RedTeamModelClient,
+    private readonly opts: { attempts?: number; backoffMs?: number; onDegraded?: (err: Error) => void } = {}
+  ) {}
+
+  async call(req: ModelCallRequest): Promise<ModelTurn> {
+    const attempts = this.opts.attempts ?? 2;
+    let lastError: Error = new Error('model call never attempted');
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        const turn = await this.primary.call(req);
+        if ((turn.text && turn.text.trim().length > 0) || (turn.functionCalls && turn.functionCalls.length > 0)) {
+          return turn;
+        }
+        lastError = new Error(`primary model returned an empty turn (attempt ${attempt})`);
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
+      if (attempt < attempts) await sleep(this.opts.backoffMs ?? 500 * attempt);
+    }
+    this.opts.onDegraded?.(lastError);
+    const turn = await this.fallback.call(req);
+    if (!(turn.text && turn.text.trim().length > 0) && !(turn.functionCalls && turn.functionCalls.length > 0)) {
+      throw lastError;
+    }
+    return turn;
+  }
+}
+
 export class ScriptedModelClient implements RedTeamModelClient {
   private queue: ModelTurn[];
   public requests: ModelCallRequest[] = [];

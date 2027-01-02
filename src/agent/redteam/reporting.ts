@@ -15,9 +15,9 @@
 
 import type { Engagement, Finding, RunRecord } from './types';
 
-const SEVERITY_ORDER: Record<string, number> = { vuln: 0, poc: 1, cred: 2, service: 3, host: 4, note: 5 };
+const SEVERITY_ORDER: Record<string, number> = { vuln: 0, poc: 1, payload: 2, cred: 3, service: 4, host: 5, note: 6 };
 
-function sortedFindings(findings: Finding[]): Finding[] {
+export function sortedFindings(findings: Finding[]): Finding[] {
   return [...findings].sort((a, b) => (SEVERITY_ORDER[a.kind] ?? 9) - (SEVERITY_ORDER[b.kind] ?? 9));
 }
 

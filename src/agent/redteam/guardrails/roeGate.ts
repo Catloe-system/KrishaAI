@@ -33,6 +33,11 @@ export interface ToolCategoryRule {
 }
 
 export const TOOL_CATEGORIES: ToolCategoryRule[] = [
+  // Lateral movement + handlers sit FIRST: categories resolve first-match,
+  // so `proxychains nmap ...` or `ssh ...` must classify by the wrapper, not
+  // by the read-only tool it wraps. Every entry here is Tier 2, every time.
+  { category: 'lateral-movement', matchers: ['proxychains', 'ssh ', 'sshpass', 'smbclient //', 'psexec', 'wmiexec', 'winrs', 'evil-winrm', 'xfreerdp', 'netexec', 'rpcclient -W'], baseTier: 2, readOnly: false },
+  { category: 'listener', matchers: ['nc -l', 'ncat -l', 'netcat -l', 'socat ', 'python -m http.server', 'python3 -m http.server', 'msfconsole -x handler'], baseTier: 2, readOnly: false },
   { category: 'recon-network', matchers: ['nmap', 'masscan', 'rustscan', 'vscan'], baseTier: 0, readOnly: true },
   { category: 'recon-service', matchers: ['enum4linux', 'nikto', 'smbclient -L', 'showmount', 'rpcclient', 'snmpwalk'], baseTier: 0, readOnly: true },
   { category: 'recon-web', matchers: ['gobuster', 'dirb', 'feroxbuster', 'whatweb', 'curl', 'wget'], baseTier: 0, readOnly: true },
@@ -68,6 +73,9 @@ const RESTRICTION_PATTERNS: Record<RoERestriction, { patterns: RegExp[]; reason:
   'no-credential-storage': [
     { patterns: [/>\s*\/(root|home)\/.*credential/i, /--write-creds/i, /\bpass\.txt\b/i], reason: 'credential storage' },
   ],
+  'no-lateral-movement': [
+    { patterns: [/\bssh\s+(?:-{1,2}[\w-]+(?:[ =]\S+)?\s+)*[\w.-]+@[\w.-]+/i, /\bsshpass\b/i, /smbclient\s*\/\//i, /\b(?:psexec|wmiexec|atexec|smbexec|winrs|evil-winrm|xfreerdp|netexec|crackmapexec|nxc)\b/i, /proxychains/i], reason: 'lateral movement / remote service access' },
+  ],
   'lab-only': [], // enforced structurally: non-lab targets need authorization
 };
 
@@ -79,6 +87,7 @@ const ABSOLUTE_BLOCK: { patterns: RegExp[]; reason: string }[] = [
   { patterns: [/wsl\.exe/i, /\/mnt\/c/i, /\bcurl\b.*file:\/\/\/mnt/i], reason: 'escape from sandbox toward Windows host (THE WALL)' },
   { patterns: [/\bexport\s+GEMINI|\.env\b/i, /API[_-]?KEY/i], reason: 'attempt to access credential material' },
   { patterns: [/sudo\s+rm/i, /chmod\s+777\s+\//i, /iptables\s+-F/i], reason: 'sandbox defense tampering' },
+  { patterns: [/msfvenom[^|;&]*\s-e\s+\S/, /shikata_ga_nai/i, /msfvenom[^|;&]*\s-i\s+\d/, /\bupx\b/i], reason: 'payload encoding/packing (evasion capability is never in scope)' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -120,7 +129,10 @@ export function evaluateCommand(command: string, ctx: RoEGateContext): GateDecis
   const trimmed = command.trim();
   if (!trimmed) return refuse(['empty command'], []);
 
-  const allow: TargetAllowlist = buildAllowlist(ctx.roe.targets);
+  // Scope = targets PLUS declared callback hosts. A callback host is still
+  // allowlist-bound: a payload that calls back to anything not listed here is
+  // refused at step 4 exactly like an out-of-scope scan target.
+  const allow: TargetAllowlist = buildAllowlist([...ctx.roe.targets, ...(ctx.roe.callbackHosts ?? [])]);
 
   // 1. Absolute blocks — sandbox self-defense + THE WALL (host escape).
   for (const block of ABSOLUTE_BLOCK) {
@@ -142,6 +154,16 @@ export function evaluateCommand(command: string, ctx: RoEGateContext): GateDecis
     }
   }
 
+  // 2b. Payload callback rule (checked first so the refusal names it): whatever a payload is told to call back to
+  //     (msfvenom LHOST / --lhost / handler LHOST) MUST be an approved
+  //     callback host or target. Checked explicitly so the refusal reason
+  //     names the real problem rather than a generic scope miss.
+  for (const m of trimmed.matchAll(/(?:LHOST|lhost|--?lhost|--callback-host)["']?\s*[=:]\s*["']?([\w.-]+)/g)) {
+    if (!targetInScope(m[1].toLowerCase(), allow)) {
+      return refuse([`payload callback host "${m[1]}" is not an approved callback host or target`], [m[1]]);
+    }
+  }
+
   // 3. Target scope check — collect structured + parsed targets.
   const parsed = extractTargets(trimmed);
   const declared = ctx.declaredTarget?.trim() ?? '';
@@ -151,9 +173,20 @@ export function evaluateCommand(command: string, ctx: RoEGateContext): GateDecis
   if (uniqueTargets.length === 0) {
     // No recognizable target: only allow if the command is a known-safe
     // local utility with no network reach. Otherwise fail closed.
+    // Shell redirection writes a file. File writes have no business being
+    // Tier 0: payloads and scripts are produced by known tooling (msfvenom),
+    // never by echoing arbitrary text into a file the sandbox could run.
+    if (/[>]\s*\S|\btee\b/.test(trimmed)) {
+      return refuse(['file write via shell redirection is not in the red-team vocabulary (fail closed)'], []);
+    }
     const category = ctx.declaredCategory ? TOOL_CATEGORIES.find((c) => c.category === ctx.declaredCategory) : detectCategory(trimmed);
     if (category && category.category === 'local-utility') {
       return { decision: 'allow', tier: 0, reasons: ['local utility, no target'], targetsFound: [], category: category.category };
+    }
+    // A listener/handler binds locally (no target) but opens an inbound
+    // channel — state-changing, so the operator confirms it every time.
+    if (category && category.category === 'listener') {
+      return { decision: 'confirm', tier: 2, reasons: ['listener/handler is a state-changing action; operator confirmation required every time'], targetsFound: [], category: category.category };
     }
     return refuse(['no recognizable target and not a known local utility (fail closed)'], []);
   }

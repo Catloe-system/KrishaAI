@@ -126,6 +126,12 @@ function isPlausibleIp(ip: string): boolean {
  * structured input. Deliberately over-broad: false positives here only
  * cause a Tier-3 refusal, which is the safe direction.
  */
+/** Output-file extensions: tokens ending in these are local files, not hostnames. */
+const FILE_EXTENSION_RE = new RegExp(
+  '\\.(?:sh|py|exe|txt|elf|bin|php|jar|war|apk|ps1|raw|xml|json|html|log|csv|md|pdf|zip)$',
+  'i'
+);
+
 export function extractTargets(command: string): { ips: string[]; hostnames: string[] } {
   const ips = new Set<string>();
   const hostnames = new Set<string>();
@@ -145,7 +151,12 @@ export function extractTargets(command: string): { ips: string[]; hostnames: str
     // (e.g. "nmap 7.94" — a single label+dot pattern without a TLD part
     // is excluded by the regex requiring a final alpha label ≥2 chars,
     // but be defensive about tool names that look dotted).
-    if (host.endsWith('.sh') || host.endsWith('.py') || host.endsWith('.exe') || host.endsWith('.txt')) continue;
+    // File names are not hosts. A hostname can never contain a path
+    // separator, and these extensions only ever name local output files
+    // (scripts, payloads, scan/evidence output). IP literals elsewhere in
+    // the command are unaffected — they are extracted above.
+    if (host.includes('/') || host.includes('\\')) continue;
+    if (FILE_EXTENSION_RE.test(host)) continue;
     hostnames.add(host);
   }
 

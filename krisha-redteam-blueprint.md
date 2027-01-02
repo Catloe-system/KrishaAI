@@ -401,6 +401,33 @@ end-to-end: find (recon) → confirm (exploit w/ voice approvals) → prove
 refused outside CIDR.
 **Exit:** full kill-chain demo on the lab, every dangerous step voice-approved.
 
+### Offense features — recon depth, vuln discovery, payloads, chaining (shipped)
+
+| Capability | Where | Boundaries |
+|---|---|---|
+| Deep reconnaissance | `recon-deep` skill + Scout | Read-only tools, Tier 0/1, in-scope only (unchanged gate) |
+| Vulnerability discovery | 9 more signatures in `vulnresearch/pipeline.ts`, `web-vuln-probe` skill | A match is a candidate; confirm still needs 2 channels + reachability |
+| Exploit + payload generation | `payload-generation` skill; `msfvenom` Tier 2 | `RoE.callbackHosts`: a payload may only call back to an approved host — anything else is refused in code. Encoding/packing/iteration flags are absolute-blocked (no evasion). Payload files stay in the disposable sandbox; a `payload` finding records the command |
+| Autonomous chaining | `expandAfterExploit` (orchestrator expansion hook) | **Opt-in via `RoE.chaining`**: `none` (default for the demo draft and non-lab engagements) / `survey` / `full` (lab default). Chain: exploit → post-exploit survey (Shade) → lateral movement (Shade) → report |
+| Lateral movement | `lateral-movement` skill + vocabulary (`ssh`, `smbclient //`, psexec-class, `proxychains` — all Tier 2) | Only hosts already in the approved target list; a one-host RoE or the `no-lateral-movement` restriction suppresses the objective and the gate blocks the commands |
+
+Still not in scope, by design: persistence, C2 frameworks, evasion/obfuscation, and any
+pivot toward a network that is not on the allowlist.
+
+### Reliability repairs — the seven observed weaknesses (shipped)
+
+| Weakness (live run) | Repair | Where |
+|---|---|---|
+| Tool blindness (guessing tool names) | `rt_list_tools` + `rt_list_skills` on every role; discipline rule updated | `redteamTools.ts`, `definitions.ts` |
+| Duplicate findings | store-level dedup: identical (kind, label, target) returns the original, idempotent | `engagementStore.addFinding` |
+| Mushy evidence | vague labels on evidence-bearing kinds rejected with guidance; notes exempt | `rt_record_finding` (MUSHY_LABEL_RE) |
+| Hallucinated acceptance ("met" with nothing recorded) | mechanical pre-check on machine-checkable criteria BEFORE the model verifier; failure is a named REDTEAM event | `orchestration/mechanicalAcceptance.ts`, orchestrator |
+| Retrying the same failed approach | retry note = directive (`CHANGE STRATEGY`, do not repeat commands) + attempt banner; `startObjective` no longer wipes the retry note | runner kickoff, orchestrator retry path |
+| Degradation under rate limits | `FallbackModelClient`: bounded retries (empty turns count as failures), then fallback client; degradation always emitted as REDTEAM_MODEL_DEGRADED | `modelClient.ts`, plane config `fallbackClient` |
+| No self-diagnosis | every underperforming run gets a plain-language diagnosis (no actions / refusals / budget) surfaced in the retry note + REDTEAM_RUN_DIAGNOSIS | runner, orchestrator |
+
+Suite: `scripts/phase-redteam-reliability.ts` (T1–T7).
+
 ### Phase 3 — Specialist growth + workloads (later, authorized only)
 AD Operator, Cloud Hunter, Reverser; `ops_start`-style allowlisted dynamic
 workloads (docker inside WSL2); persistence/C2 discussion only when there is

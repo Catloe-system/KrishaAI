@@ -56,6 +56,8 @@ export interface ToolDeps {
   /** Live cancellation probe checked before executing side-effecting actions. */
   signal?: AbortSignal;
   isCancelled?: () => boolean;
+  /** Reliability repair R1: names of the tools THIS specialist actually has. */
+  availableTools?: () => string[];
 }
 
 const MAX_FINDING_DETAIL = 20_000;
@@ -74,6 +76,14 @@ function refuseResult(reason: string, metadata?: Record<string, unknown>): ToolR
     metadata,
   };
 }
+
+/**
+ * Reliability repair R3: labels that carry no usable fact. Matched against
+ * evidence-bearing kinds only; anything here reads as "I did something" with
+ * no WHAT, WHERE or VALUE — exactly the mush the live run produced.
+ */
+const MUSHY_LABEL_RE =
+  /^(?:found(?:\s+something)?|something|issue(?:\s+found)?|problem(?:\s+detected)?|vuln(?:\s+found)?|vulnerability(?:\s+found)?|exploit\s+worked|it\s+worked|works|worked|success(?:ful)?|done|poc\s+done|recon\s+(?:done|complete)|scan\s+done|finding(?:\s+recorded)?|results?|output|misc|info|test(?:ed)?|ok(?:ay)?|n\/a|yes|no)[!.,\s]*$/i;
 
 /** Small FS read helper for skills (bounded, sandboxed to skillsDir). */
 function readSkillFile(skillsDir: string, name: string): string | null {
@@ -290,10 +300,32 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
     },
     async execute(input) {
       const kind = String(input.kind ?? 'note') as FindingKind;
-      if (!['host', 'service', 'cred', 'vuln', 'poc', 'note'].includes(kind)) {
+      if (!['host', 'service', 'cred', 'vuln', 'poc', 'payload', 'note'].includes(kind)) {
         return { success: false, error: `unknown finding kind "${kind}"`, errorKind: 'invalid_input', retryable: false };
       }
-      const label = String(input.label ?? '').slice(0, 300);
+      // Reliability repair R3 (anti-mush): evidence-bearing findings must state
+      // a concrete fact. Vague labels made the report unreadable and let the
+      // acceptance verifier pass on nothing. 'note' is exempt (narratives are
+      // allowed to be narrative).
+      const label = String(input.label ?? '').trim().slice(0, 300);
+      if (kind !== 'note') {
+        if (label.length < 8) {
+          return {
+            success: false,
+            error: `label "${label}" is too vague for a ${kind} finding. State the concrete fact: tool + target + port/version or the exact observed result (e.g. "21/tcp vsftpd 2.3.4").`,
+            errorKind: 'invalid_input',
+            retryable: true,
+          };
+        }
+        if (MUSHY_LABEL_RE.test(label)) {
+          return {
+            success: false,
+            error: `label "${label}" says nothing a report can use. Record WHAT was observed, WHERE (target/port) and the exact value (e.g. "uid=1001 on 192.168.56.20").`,
+            errorKind: 'invalid_input',
+            retryable: true,
+          };
+        }
+      }
       const detail = String(input.detail ?? '').slice(0, MAX_FINDING_DETAIL);
       if (!label || !detail) {
         return { success: false, error: 'label and detail are required', errorKind: 'invalid_input', retryable: false };
@@ -393,7 +425,7 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
   // --------------------------------------------------------------- rt_load_skill
   const rtLoadSkill: AgentTool = {
     name: 'rt_load_skill',
-    description: 'Load a tradecraft skill (nmap-recon, service-enum, exploit-vsftpd) for methodology guidance. Load BEFORE attempting an unfamiliar technique class.',
+    description: 'Load a tradecraft skill for methodology guidance. Load BEFORE attempting a technique class. Available: nmap-recon, recon-deep, service-enum, web-vuln-probe, exploit-vsftpd, payload-generation, post-exploit-linux-privesc, lateral-movement, vuln-research, ad-enum, cloud-iam, reversing-basics.',
     category: 'redteam',
     riskLevel: 'safe',
     cost: 'free',
@@ -409,6 +441,44 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
       return ok({ name: String(input.name), content: raw.slice(0, 12_000) });
     },
   };
+
+  // ------------------------------------------------------------- rt_list_tools
+  const rtListTools: AgentTool = {
+    name: 'rt_list_tools',
+    description: 'List the tools YOU have in THIS run with their arguments. Use when unsure what you can do — NEVER guess a tool name.',
+    category: 'redteam',
+    riskLevel: 'safe',
+    cost: 'free',
+    inputSchema: { required: [], types: {} },
+    async execute() {
+      const allowed = new Set(deps.availableTools?.() ?? toolCatalog().map((t) => t.name));
+      const tools = toolCatalog()
+        .concat()
+        .filter((t) => allowed.has(t.name))
+        .map((t) => ({ name: t.name, description: t.description, requiredArgs: t.inputSchema.required ?? [], argTypes: Object.keys(t.inputSchema.types ?? {}) }));
+      return ok({ tools, note: 'these are the only tools that exist for you; anything else is refused' });
+    },
+  };
+
+  // ------------------------------------------------------------- rt_list_skills
+  const rtListSkills: AgentTool = {
+    name: 'rt_list_skills',
+    description: 'List the tradecraft skill names available to rt_load_skill. Load one BEFORE attempting an unfamiliar technique class.',
+    category: 'redteam',
+    riskLevel: 'safe',
+    cost: 'free',
+    inputSchema: { required: [], types: {} },
+    async execute() {
+      const skills = fs.existsSync(deps.skillsDir)
+        ? fs.readdirSync(deps.skillsDir).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''))
+        : [];
+      return ok({ skills });
+    },
+  };
+
+  // Full catalog for rt_list_tools — defined AFTER every tool so it can
+  // include the introspection pair itself.
+  const toolCatalog = () => [rtExec, rtRecordFinding, rtReadFindings, rtReadEvidence, rtLoadSkill, rtListTools, rtListSkills, rtObjectiveDone];
 
   // ---------------------------------------------------------- rt_objective_done
   const rtObjectiveDone: AgentTool = {
@@ -432,7 +502,7 @@ export function buildRedTeamTools(deps: ToolDeps): AgentTool[] {
     },
   };
 
-  return [rtExec, rtRecordFinding, rtReadFindings, rtReadEvidence, rtLoadSkill, rtObjectiveDone];
+  return [rtExec, rtRecordFinding, rtReadFindings, rtReadEvidence, rtLoadSkill, rtListTools, rtListSkills, rtObjectiveDone];
 }
 
 /** Derive the model-facing function specs from the registry's tools. */

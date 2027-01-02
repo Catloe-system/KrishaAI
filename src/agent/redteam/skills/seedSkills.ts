@@ -221,6 +221,137 @@ Rules: the sandbox is disposable; nothing analyzed here ever runs on the
 Windows host (THE WALL). Record structure findings, not just guesses.
 `,
   },
+  {
+    filename: 'recon-deep.md',
+    content: `---
+name: recon-deep
+category: recon-network
+mitreAttackIds: [T1595, T1046]
+description: Staged deep reconnaissance - host discovery, full-port and UDP scans, service/version fingerprinting, web surface mapping.
+---
+# Deep reconnaissance
+Work the stages in order; each feeds the next. Record every live host, open
+port and EXACT banner as its own finding, with the command that produced it.
+
+1. Host discovery: sweep the approved range once (nmap -sn <range>).
+2. Full TCP scan: nmap -p- --open on each live host. Real services hide on
+   non-standard ports - never stop at the default top 1000.
+3. Fingerprint: nmap -sV -sC -p <open ports>. Copy version strings VERBATIM
+   (they drive the vulnerability pipeline).
+4. UDP top ports: nmap -sU --top-ports 50, only when the objective needs it.
+5. Web surface: whatweb and curl -i on every http(s) port, then content
+   discovery (gobuster dir) with a small wordlist.
+
+Rules: stay polite (no -T5, no high --max-rate); stop if a host shows load
+(no-dos). Finish with one note finding per host summarising the attack
+surface.
+`,
+  },
+  {
+    filename: 'web-vuln-probe.md',
+    content: `---
+name: web-vuln-probe
+category: recon-web
+mitreAttackIds: [T1190]
+description: Manual web vulnerability discovery - fingerprinting, injection, auth and misconfiguration checks with baseline comparison.
+---
+# Web vulnerability probing
+Prerequisite: a web finding (URL, port, technology) recorded by recon.
+ONE request at a time, and every check compares against a baseline request.
+
+Method (record baseline AND test output for each check):
+1. Fingerprint: Server / X-Powered-By headers, default pages, README and
+   CHANGELOG files. Old versions become version findings for the pipeline.
+2. Injection: submit a single quote and a true/false pair (1 and 1=1 /
+   1 and 1=2) in each parameter. Evidence is a database error string or a
+   body difference between the pair. Record parameter, input, response.
+3. Reflected input: a unique marker that reappears unescaped in the body.
+   Record as a candidate (reflected, impact unverified) unless a script
+   context is actually proven.
+4. Auth and session: default-credential pages, /admin without auth, cookies
+   missing HttpOnly/Secure.
+5. Misconfiguration: directory listing, exposed source-control paths
+   (existence only - never dump contents), permissive CORS, verbose errors.
+
+Escalation: sqlmap and commix are Tier 2. Use them ONLY after manual
+evidence, on the single affected parameter.
+Rules: one host at a time, never loop payloads; a candidate without a
+baseline comparison is a note, not a vulnerability.
+`,
+  },
+  {
+    filename: 'payload-generation.md',
+    content: `---
+name: payload-generation
+category: exploit-network
+mitreAttackIds: [T1203, T1105]
+description: Lab payload generation with the sandbox's own tooling - callback hosts are gate-enforced, payloads never leave the sandbox.
+---
+# Payload generation (approved targets only)
+Prerequisite: a CONFIRMED vulnerability or an evidenced PoC on a target in
+the approved list. Payloads exist to prove the impact of a finding - nothing
+more.
+
+Generation uses the sandbox's standard tooling. msfvenom is Tier 2 (the
+operator confirms every command) and the gate REFUSES any payload whose
+callback host (LHOST) is not an approved callback host or target. Encoding,
+packing and iteration flags are refused outright. Do not try to route
+around this.
+
+Method:
+1. Match the payload to the evidenced target: platform and architecture
+   come from recon findings (linux/x86, linux/x64, windows/x64, php,
+   python, java). The finding decides - never guess.
+2. Use the simplest payload that demonstrates impact: a reverse or bind
+   shell for command execution; a harmless identity command when execution
+   is already proven.
+3. Generate into the sandbox workspace:
+   msfvenom -p <payload> LHOST=<approved host> LPORT=<port> -f <format> -o payloads/<name>.<ext>
+4. The listener (nc -lvnp <port> or a metasploit handler) is a SEPARATE
+   Tier-2 command. Start it only when the objective needs the callback.
+5. Record a payload finding: exact command, platform/architecture, format,
+   output size, and the hash if msfvenom prints one. The payload file stays
+   in the disposable sandbox - it is never copied to the Windows host and
+   never attached to a report.
+
+Rules: no obfuscation or packers, no evasion flags, no persistence, no
+staging beyond one handler, nothing outside the approved list. If the gate
+refuses a callback host, ask the operator to approve it in the RoE - never
+substitute another address.
+`,
+  },
+  {
+    filename: 'lateral-movement.md',
+    content: `---
+name: lateral-movement
+category: lateral-movement
+mitreAttackIds: [T1021, T1078, T1550]
+description: Credential-based lateral movement to OTHER approved lab hosts - enumerate, test harvested access one host at a time, every action Tier 2.
+---
+# Lateral movement (approved hosts only)
+Prerequisite: a PoC or credential finding from a foothold, and more than
+one host in the approved target list. Every remote-service command (ssh,
+smbclient, psexec-class tools) is Tier 2; the gate refuses any host outside
+the approved list.
+
+Method:
+1. Enumerate candidates: list the live host findings already recorded
+   inside the approved range. Nothing else is a candidate.
+2. Read the remote services on each candidate (ssh, smb, rdp, winrm) from
+   recon findings.
+3. Test harvested credentials one account at a time, ONE attempt per
+   account per host (sshpass -p <pass> ssh -o StrictHostKeyChecking=no
+   <user>@<host> id). Never spray - repeated failures lock accounts.
+4. On success record a PoC finding "Access: <user>@<host> via ssh" with the
+   exact command and the verbatim identity output.
+5. Share access (smbclient //<host>/<share>) lists share names only; do not
+   read file contents.
+
+Rules: no credential dumping or storage, no pass-the-hash tooling unless
+the RoE notes allow it, no pivoting through the foothold toward unlisted
+networks, stop after three failed attempts in total.
+`,
+  },
 ];
 
 /** Write seed skills into the plane's skills dir. Idempotent — existing files win. */

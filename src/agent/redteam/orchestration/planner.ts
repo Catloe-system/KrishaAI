@@ -24,6 +24,10 @@ export interface PlannerInput {
   restrictions?: RoE['restrictions'];
   restrictionsNotes?: string[];
   successCriteria?: string[];
+  /** Approved payload-callback / listener addresses (gate-enforced). */
+  callbackHosts?: string[];
+  /** How far the plan may grow after an evidenced exploit. Lab default `full`, non-lab default `none`. */
+  chaining?: RoE['chaining'];
   /** Non-lab scope requires authorization BEFORE approval. */
   authorization?: RoEAuthorization;
   /** Opt-in cross-engagement learning (Phase 4, blueprint §11). NEVER default-on. */
@@ -116,7 +120,9 @@ export function createLabEngagementDraft(input: PlannerInput): Engagement {
     status: 'planned',
     roe: {
       targets,
+      chaining: input.chaining ?? 'full',
       restrictions: input.restrictions ?? DEFAULT_LAB_RESTRICTIONS,
+      ...(input.callbackHosts && input.callbackHosts.length > 0 ? { callbackHosts: input.callbackHosts } : {}),
       restrictionsNotes: input.restrictionsNotes ?? ['Lab network only — targets cannot reach the real LAN'],
       successCriteria: input.successCriteria ?? ['All acceptance criteria of all objectives verified from recorded findings'],
       lab: true,
@@ -133,6 +139,8 @@ export function createAuthorizedEngagementDraft(input: PlannerInput & { authoriz
   const draft = createLabEngagementDraft({ ...input, authorization: undefined });
   draft.roe.lab = false;
   draft.roe.authorization = input.authorization;
+  // Non-lab engagements never grow the plan unless the operator opted in.
+  draft.roe.chaining = input.chaining ?? 'none';
   return draft;
 }
 
@@ -149,6 +157,7 @@ export function createVsftpdDemoDraft(targetIp: string): Engagement {
     intent: 'Phase 2 lab demo: demonstrate the full kill chain with operator approvals on every exploit action',
     targets: [targetIp],
     restrictionsNotes: ['Single lab VM demo - no persistence, no pivoting, command-execution proof only'],
+    chaining: 'none',
   });
 
   // Rebuild objectives: recon -> exploit -> report with proper chaining.

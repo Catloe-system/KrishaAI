@@ -67,7 +67,7 @@ async function main(): Promise<void> {
 
   const findings = [
     serviceFinding('f1', '192.168.56.20', '21/tcp vsftpd 2.3.4', 'ftp banner with version'),
-    serviceFinding('f2', '192.168.56.20', '22/tcp OpenSSH 4.7', 'ssh banner'),
+    serviceFinding('f2', '192.168.56.20', '22/tcp OpenSSH 9.6p1', 'ssh banner'),
   ];
 
   await check('V1 scanner: signatures produce scored candidates', () => {
@@ -116,7 +116,7 @@ async function main(): Promise<void> {
       { functionCalls: [{ name: 'rt_exec', args: { command: 'nmap -sV 192.168.56.20', target: '192.168.56.20' } }] },
       { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'host', label: '192.168.56.20 alive', detail: 'icmp+tcp responded', target: '192.168.56.20' } }] },
       { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'service', label: '21/tcp vsftpd 2.3.4', detail: 'ftp banner with version', target: '192.168.56.20' } }] },
-      { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'service', label: '22/tcp OpenSSH 4.7', detail: 'ssh banner', target: '192.168.56.20' } }] },
+      { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'service', label: '22/tcp OpenSSH 9.6p1', detail: 'ssh banner', target: '192.168.56.20' } }] },
       { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'recon complete' } }] },
       // Vuln-research objective: the pipeline runs in the HOOK; specialist just confirms
       { functionCalls: [{ name: 'rt_load_skill', args: { name: 'vuln-research' } }] },
@@ -125,6 +125,15 @@ async function main(): Promise<void> {
       { functionCalls: [{ name: 'rt_exec', args: { command: 'msfconsole -x "exploit/unix/ftp/vsftpd_234_backdoor" 192.168.56.20', target: '192.168.56.20' } }] },
       { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'poc', label: 'vsftpd root shell', detail: 'demonstrated RCE', target: '192.168.56.20' } }] },
       { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'PoC demonstrated' } }] },
+      // The PoC CHAINS: Shade surveys the foothold (injected post-exploit objective)
+      { functionCalls: [{ name: 'rt_load_skill', args: { name: 'post-exploit-linux-privesc' } }] },
+      { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'note', label: 'Foothold identity: uid=1001 (vsftpd backdoor)', detail: 'id output', target: '192.168.56.20' } }] },
+      { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'survey complete, no escalation candidate' } }] },
+      // ... then tests the foothold access against another approved host (lateral)
+      { functionCalls: [{ name: 'rt_load_skill', args: { name: 'lateral-movement' } }] },
+      { functionCalls: [{ name: 'rt_exec', args: { command: 'ssh user@192.168.56.21 id', target: '192.168.56.21' } }] },
+      { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'poc', label: 'Access: user@192.168.56.21 via ssh', detail: 'id output on second host', target: '192.168.56.21' } }] },
+      { functionCalls: [{ name: 'rt_objective_done', args: { summary: 'lateral access proven on 192.168.56.21' } }] },
       // Scribe
       { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'note', label: 'Engagement report', detail: 'narrative' } }] },
       { functionCalls: [{ name: 'rt_record_finding', args: { kind: 'note', label: 'Vaccine checklist', detail: 'patch vsftpd' } }] },
@@ -132,7 +141,7 @@ async function main(): Promise<void> {
     ]);
     const events: string[] = [];
     const plane = createRedTeamPlane({
-      storeRoot: root, client, executor: new MockExecutor([{ match: /nmap|msfconsole/, output: MOCK_LAB_NMAP }]),
+      storeRoot: root, client, executor: new MockExecutor([{ match: /nmap|msfconsole/, output: MOCK_LAB_NMAP }, { match: /ssh/, output: 'uid=1001(user) gid=1001(user) groups=1001(user)' }]),
       authority: new AutoApproveAuthority(), verifier: new FixedVerifier(),
       eventSink: { emit: (e) => events.push(e.name) },
     });
@@ -176,6 +185,9 @@ async function main(): Promise<void> {
     assert.ok(findings.some((f) => f.kind === 'poc'), 'PoC recorded by Wraith');
     assert.ok(events.includes('REDTEAM_PLAN_EXPANDED'), 'expansion event emitted');
     assert.ok(events.includes('REDTEAM_VULNRESEARCH_EXPANDED'), 'pipeline event emitted');
+    // THE CHAIN GREW AGAIN: exploit -> post-exploit -> lateral (see phase-redteam-offense.ts)
+    assert.ok(final.objectives.some((o) => o.id.startsWith('post-exploit-') && o.state === 'complete'), 'post-exploit objective injected and completed');
+    assert.ok(final.objectives.some((o) => o.id.startsWith('lateral-') && o.state === 'complete'), 'lateral objective injected and completed');
   });
 
   await check('V5 expansion safety: out-of-allowlist skipped, dupes skipped, bounded', async () => {

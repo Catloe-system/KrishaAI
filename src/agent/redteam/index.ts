@@ -37,6 +37,7 @@ import { REDTEAM_VERSION } from './types';
 import { JsonEngagementStore, defaultStoreRoot, type EngagementStore } from './store/engagementStore';
 import { ToolRegistry } from '../toolRegistry';
 import { buildRedTeamTools } from './tools/redteamTools';
+import { FallbackModelClient } from './specialists/modelClient';
 import { seedSkills } from './skills/seedSkills';
 import { SpecialistRunner } from './specialists/runner';
 import { ModelAcceptanceVerifier, RedTeamOrchestrator, type AcceptanceVerifier } from './orchestration/orchestrator';
@@ -46,12 +47,19 @@ import { QueuedApprovalAuthority } from './guardrails/hitl';
 import { buildReportMarkdown, buildMemoryDigest, type MemoryDigest } from './reporting';
 import { DeceptionPlane, MockHoneypotRuntime } from './deception/registry';
 import { scanFindings, detect, verify, confirmedVulnFinding } from './vulnresearch/pipeline';
-import { expandAfterVulnResearch } from './orchestration/expansion';
+import { expandAfterExploit, expandAfterVulnResearch } from './orchestration/expansion';
 
 export interface RedTeamPlaneConfig {
   storeRoot?: string;
   /** REQUIRED: how specialists reach the LLM (GeminiRedTeamClient in prod). */
   client: RedTeamModelClient;
+  /**
+   * Reliability repair R6: optional fallback model. When the primary errors
+   * or returns empty turns repeatedly, specialist turns are served by this
+   * client instead of stalling the objective. Never used silently — a
+   * REDTEAM_MODEL_DEGRADED event is emitted on every fallback switch.
+   */
+  fallbackClient?: RedTeamModelClient;
   /** REQUIRED: where commands run (WslSandboxExecutor in prod, MockExecutor in tests). */
   executor: ExecutorBridge;
   /** Approval authority (defaults to QueuedApprovalAuthority — server/manual). */
@@ -134,7 +142,12 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
     })
   );
 
-  const runner = new SpecialistRunner({ store, client: config.client, executor, authority, skillsDir, emit });
+  const effectiveClient = config.fallbackClient
+    ? new FallbackModelClient(config.client, config.fallbackClient, {
+        onDegraded: (err) => emit?.('REDTEAM_MODEL_DEGRADED', { engagementId: undefined, error: String(err.message ?? err) }),
+      })
+    : config.client;
+  const runner = new SpecialistRunner({ store, client: effectiveClient, executor, authority, skillsDir, emit });
   const verifier = config.verifier ?? new ModelAcceptanceVerifier(config.client);
 
   // Deception plane: standing honeypot infrastructure in its OWN store
@@ -146,6 +159,19 @@ export function createRedTeamPlane(config: RedTeamPlaneConfig): RedTeamPlane {
   // completes, run the Scanner→Detector→Verifier pipeline over the findings,
   // persist CONFIRMED vulns, and inject RoE-checked exploit objectives.
   const expansionHook = async (engagement: Engagement, completed: import('./types').Objective) => {
+    // Chaining (offense work): a COMPLETED exploit with an evidenced PoC
+    // grows the plan — post-exploit survey, then lateral movement to other
+    // approved hosts (only when the RoE has room and permits it).
+    if (completed.id.startsWith('exploit-')) {
+      const findings = await store.listFindings(engagement.id);
+      const injected = expandAfterExploit(engagement, completed, findings);
+      emit?.('REDTEAM_OFFENSE_EXPANDED', {
+        engagementId: engagement.id,
+        after: completed.id,
+        injected: injected.map((o) => o.id),
+      });
+      return injected;
+    }
     if (!completed.id.startsWith('vuln-research')) return [];
     const findings = await store.listFindings(engagement.id);
     const verifications = verify(detect(scanFindings(findings), findings), findings);
@@ -290,7 +316,7 @@ export { REDTEAM_VERSION };
 export { JsonEngagementStore, defaultStoreRoot } from './store/engagementStore';
 export { MockExecutor } from './executor/mockExecutor';
 export { WslSandboxExecutor } from './executor/sandboxExecutor';
-export { GeminiRedTeamClient, ScriptedModelClient } from './specialists/modelClient';
+export { FallbackModelClient, GeminiRedTeamClient, ScriptedModelClient } from './specialists/modelClient';
 export { QueuedApprovalAuthority, InlineApprovalAuthority, AutoApproveAuthority } from './guardrails/hitl';
 export { evaluateCommand, validateApprovalReadiness } from './guardrails/roeGate';
 export { ModelAcceptanceVerifier, RedTeamOrchestrator } from './orchestration/orchestrator';
@@ -298,5 +324,5 @@ export { createLabEngagementDraft } from './orchestration/planner';
 export { DeceptionPlane, MockHoneypotRuntime, classifyEvent } from './deception/registry';
 export { recognizeDeception } from './deception/analyze';
 export { scanFindings, detect, verify, confirmedVulnFinding } from './vulnresearch/pipeline';
-export { expandAfterVulnResearch } from './orchestration/expansion';
+export { expandAfterExploit, expandAfterVulnResearch } from './orchestration/expansion';
 export { createReValidationDraft } from './orchestration/revalidation';

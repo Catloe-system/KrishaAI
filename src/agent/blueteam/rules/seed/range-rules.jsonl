@@ -1,0 +1,5 @@
+{"id": "range-vsftpd-backdoor-arm", "level": "critical", "title": "vsftpd 2.3.4 backdoor arm (USER with smiley)", "mitre": ["T1190", "CVE-2011-2523"], "match": {"raw": "re:USER\\s+.*:\\)"}}
+{"id": "range-vsftpd-backdoor-connect", "level": "critical", "title": "vsftpd backdoor connect-back on port 6200", "mitre": ["T1190", "CVE-2011-2523"], "match": {"raw": "re:6200|connect-back shell"}}
+{"id": "range-ssh-auth-failure-burst", "level": "high", "title": "SSH auth failure burst (5 in 60s per user)", "mitre": ["T1110"], "selections": {"fail": {"raw": "re:failed password|authentication failure|invalid user"}}, "condition": "fail", "count": 5, "withinSeconds": 60, "groupBy": "user"}
+{"id": "range-ftp-anon-success", "level": "low", "title": "Anonymous FTP login succeeded", "mitre": ["T1078"], "match": {"raw": "re:anonymous.*logged in|ftp.*230"}}
+{"id": "range-web-generic-probe", "level": "low", "title": "Generic web probe", "mitre": ["T1595"], "match": {"uri": "re:admin|backup|\\.env|wp-login|phpmyadmin|\\.git/"}}

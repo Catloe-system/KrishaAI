@@ -1,0 +1,6 @@
+{"id": "web-path-traversal", "level": "high", "title": "Path traversal attempt", "mitre": ["T1083"], "selections": {"uri": {"uri": "re:\\\\.\\./|\\.\\./|%2e%2e"}, "param": {"raw": "../"}}, "condition": "uri or param"}
+{"id": "web-sqli-probe", "level": "high", "title": "SQL injection probe", "mitre": ["T1190"], "selections": {"classic": {"uri": "re:(')\\s*(or|and)\\s+\\d+=\\d+|union.+select"}, "error": {"raw": "re:sql syntax|mysql error|unterminated quoted"}}, "condition": "classic or error"}
+{"id": "web-cmd-injection", "level": "critical", "title": "Shell command injection attempt", "mitre": ["T1059"], "selections": {"cmd": {"uri": "re:(%3B|;)(\\s|%20)*(curl|wget|nc|bash|sh|powershell|cmd)"}}, "condition": "cmd"}
+{"id": "web-xss-probe", "level": "medium", "title": "XSS probe", "mitre": ["T1189"], "selections": {"xss": {"uri": "re:(%3C|<)script|javascript:|onerror"}}, "condition": "xss"}
+{"id": "web-scanner-ua", "level": "low", "title": "Known scanner user agent", "mitre": ["T1595"], "match": {"user_agent": "re:sqlmap|nikto|nmap|masscan|gobuster|wpscan|acunetix|nessus"}}
+{"id": "web-shell-uri", "level": "critical", "title": "Webshell endpoint access", "mitre": ["T1505.003"], "match": {"uri": "re:(cmd|shell|c99|r57|webshell)\\.(php|jsp|asp|aspx)$"}}

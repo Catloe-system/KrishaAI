@@ -44,6 +44,7 @@ import {
 import { generateChatOrUnavailable, CHAT_UNAVAILABLE } from './src/agent/routing/chatAvailability';
 import { createFileEpisodeSink } from "./src/server/episodeLogFile";
 import { createRedTeamRouter, redteamEmergencyStop } from "./src/server/redteamRouter";
+import { createBlueTeamRouter } from "./src/server/blueTeamRouter";
 import {
   EpisodeLogger,
   redactEpisode,
@@ -800,6 +801,8 @@ app.use((req, res, next) => {
 // so every side-effecting route passes through it (redteam.engagement is
 // default-deny). See src/agent/redteam/ + krisha-redteam-blueprint.md.
 app.use("/api/redteam", createRedTeamRouter());
+// Blue Team Plane (B1): read-only observation surface - all GET routes.
+app.use("/api/blue", createBlueTeamRouter());
 
 // Lazy Google GenAI Client
 let genAIClient: GoogleGenAI | null = null;

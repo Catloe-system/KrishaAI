@@ -175,11 +175,19 @@ async function main(): Promise<void> {
     const root = tempRoot('a4');
     const { plane, engagement } = await previousEngagement(root, {});
     const rv = createReValidationDraft(engagement, await plane.findings(engagement.id))!;
+    // Tool contract (harness update): rt_exec acts only on an ACTIVE
+    // engagement. The draft walks to active in the store directly (the
+    // orchestrator path is A2's job). The point under test: even an ACTIVE
+    // re-validation engagement inherits the RoE refusal discipline.
+    const created = await plane.store.create(rv.draft);
+    await plane.approve(created.id, 'approve', 'ui');
+    const live = { ...(await plane.getEngagement(created.id))!, status: 'active' as const };
+    await plane.store.save(live);
     const counters = { toolCalls: 0, interrupts: 0, refusals: 0, denied: 0, abortEngagement: false };
     const tools = (await import('../src/agent/redteam/tools/redteamTools')).buildRedTeamTools({
       store: plane.store, executor: new MockExecutor(), authority: new AutoApproveAuthority(),
       skillsDir: path.join(root, 'skills'),
-      engagement: () => rv.draft, objective: () => rv.draft.objectives[0], counters,
+      engagement: () => live, objective: () => live.objectives[0], counters,
     });
     const refused = await tools[0].execute(
       { command: 'nmap -sV 203.0.113.10', target: '203.0.113.10' },

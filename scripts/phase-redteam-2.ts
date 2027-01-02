@@ -164,9 +164,16 @@ async function main(): Promise<void> {
     const expected = createHash('sha256').update(fs.readFileSync(scopePath, 'utf8')).digest('hex');
     assert.strictEqual(approval.engagement!.roe.authorization!.scopeSha256, expected, 'hash matches the document');
 
+    // Tool contract (harness update): rt_exec acts only on an ACTIVE
+    // engagement — stale closures must never bypass pause/abort/estop. The
+    // gate-level test walks the engagement to active in the store directly;
+    // the orchestrator path is covered by the re-validation suite.
+    const liveEngagement = { ...approval.engagement!, status: 'active' as const };
+    await plane.store.save(liveEngagement);
+
     // Gate: in-scope target proceeds to tier classification (not refused).
     const counters = { toolCalls: 0, interrupts: 0, refusals: 0, denied: 0, abortEngagement: false };
-    const engagement = approval.engagement!;
+    const engagement = liveEngagement;
     const tools = buildRedTeamTools({
       store: plane.store, executor: new MockExecutor(), authority: new AutoApproveAuthority(),
       skillsDir: path.join(root, 'skills'),
@@ -195,7 +202,9 @@ async function main(): Promise<void> {
     await plane.store.create(draft);
     const approval = await plane.approve(draft.id, 'approve');
     assert.strictEqual(approval.problems.length, 0);
-    const engagement = approval.engagement!;
+    // Tool contract (harness update): tools act only on an ACTIVE engagement.
+    const engagement = { ...approval.engagement!, status: 'active' as const };
+    await plane.store.save(engagement);
     const counters = { toolCalls: 0, interrupts: 0, refusals: 0, denied: 0, abortEngagement: false };
     const tools = buildRedTeamTools({
       store: plane.store, executor: plane.executor, authority: new AutoApproveAuthority(),

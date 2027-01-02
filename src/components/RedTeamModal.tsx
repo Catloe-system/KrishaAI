@@ -13,6 +13,7 @@
  * honestly instead of hiding it.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BluePanel } from './BluePanel';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   X, Shield, ShieldAlert, Play, Pause, Square, Check, Ban, RefreshCw,
@@ -253,8 +254,7 @@ export const RedTeamModal: React.FC<RedTeamModalProps> = ({ isOpen, onClose }) =
         )}
 
         {/* Live event ticker (SSE) */}
-        {liveEvents.length > 0 && (
-          <div className="flex items-center gap-2 px-6 py-1.5 border-b border-red-900/30 bg-[#04060f] overflow-x-auto">
+        {liveEvents.length > 0 && (          <div className="flex items-center gap-2 px-6 py-1.5 border-b border-red-900/30 bg-[#04060f] overflow-x-auto">
             <span className="flex items-center gap-1 text-[10px] uppercase tracking-widest text-emerald-400 font-bold shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> live
             </span>
@@ -265,6 +265,11 @@ export const RedTeamModal: React.FC<RedTeamModalProps> = ({ isOpen, onClose }) =
             ))}
           </div>
         )}
+
+        {/* Blue Team Plane - detection panel (B1) */}
+        <div className="px-6 pt-4">
+          <BluePanel />
+        </div>
 
         {/* HITL interrupt queue */}
         {approvals.length > 0 && (

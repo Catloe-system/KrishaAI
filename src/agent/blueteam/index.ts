@@ -17,3 +17,24 @@ export { BlueEventStore, resolveBlueRoot } from './store/blueStore';
 export type { BlueStoreOptions, ListOptions, ListResult, StoreStats } from './store/blueStore';
 export { BlueEventHub } from './store/hub';
 export type { BlueHubEvent } from './store/hub';
+export { BlueIncidentStore } from './store/incidents';
+export type { BlueIncidentStoreOptions } from './store/incidents';
+
+// Sensors + monitor (B1)
+export { TailCore, identityOf } from './sensors/tail';
+export type {
+  RemoteFile,
+  FileIdentity,
+  TailCursor,
+  TailGap,
+  TailGapKind,
+  TailLine,
+  TailPollResult,
+  TailCoreOptions,
+} from './sensors/tail';
+export { LocalTailSensor, LocalTailFile } from './sensors/localTail';
+export type { LocalTailOptions } from './sensors/localTail';
+export { SshTailSensor, SshTailFile, spawnSshRunner, DEFAULT_LAB_CIDR } from './sensors/sshTail';
+export type { SshTailOptions, SshCommandRunner } from './sensors/sshTail';
+export { BlueMonitor } from './monitor';
+export type { BlueMonitorOptions, MonitorStatus, SensorStatus, PollableSensor } from './monitor';
